@@ -3,7 +3,7 @@ module github.com/muhac/actions-runner-pool
 go 1.26.1
 
 require (
-	github.com/golang-jwt/jwt/v5 v5.3.1
+	github.com/golang-jwt/jwt/v5 v5.4.0
 	github.com/prometheus/client_golang v1.25.0
 	modernc.org/sqlite v1.64.0
 )
