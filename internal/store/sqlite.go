@@ -121,8 +121,21 @@ func (s *SQLite) GetOrCreateInstanceID(ctx context.Context) (string, error) {
 // the manifest flow yet. The handlers map this to HTTP 409.
 var ErrNoAppConfig = errors.New("app_config row does not exist; run /setup first")
 
+// ErrAppConfigExists is returned by SaveAppConfig when an App is already
+// stored for the same base URL. The handlers map this to HTTP 409.
+var ErrAppConfigExists = errors.New("app_config already exists for this base_url")
+
 // ---------------- app_config ----------------
 
+// SaveAppConfig stores the App created by the manifest flow. It writes
+// only when no App is stored yet or the stored one belongs to a different
+// base URL (the documented BASE_URL migration); otherwise it returns
+// ErrAppConfigExists and leaves the row untouched.
+//
+// The condition lives in the statement, not in the caller, because the
+// setup callback is reachable without authentication: a check-then-write
+// in the handler alone could be raced, and any future caller would have
+// to remember to repeat it.
 func (s *SQLite) SaveAppConfig(ctx context.Context, cfg *AppConfig) error {
 	const q = `
 INSERT INTO app_config (id, app_id, slug, webhook_secret, pem, client_id, client_secret, base_url)
@@ -130,11 +143,22 @@ VALUES (1, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
   app_id=excluded.app_id, slug=excluded.slug, webhook_secret=excluded.webhook_secret,
   pem=excluded.pem, client_id=excluded.client_id, client_secret=excluded.client_secret,
-  base_url=excluded.base_url`
-	_, err := s.db.ExecContext(ctx, q,
+  base_url=excluded.base_url, created_at=CURRENT_TIMESTAMP
+WHERE app_config.base_url <> excluded.base_url`
+	res, err := s.db.ExecContext(ctx, q,
 		cfg.AppID, cfg.Slug, cfg.WebhookSecret, cfg.PEM,
 		cfg.ClientID, cfg.ClientSecret, cfg.BaseURL)
-	return err
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrAppConfigExists
+	}
+	return nil
 }
 
 // UpdateAppConfigWebhookSecret writes only the webhook_secret column.

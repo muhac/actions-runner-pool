@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 )
@@ -95,13 +96,75 @@ func TestSaveAndGetAppConfig(t *testing.T) {
 		t.Fatalf("round-trip mismatch: %+v", got)
 	}
 
-	cfg.WebhookSecret = "new"
-	if err := s.SaveAppConfig(ctx, cfg); err != nil {
+}
+
+func TestSaveAppConfig_RefusesOverwriteForSameBaseURL(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+
+	owner := &AppConfig{
+		AppID: 42, Slug: "owner-app", WebhookSecret: "owner-secret",
+		PEM: []byte("OWNER-PEM"), ClientID: "Iv1.owner", ClientSecret: "owner-client",
+		BaseURL: "https://example.com",
+	}
+	if err := s.SaveAppConfig(ctx, owner); err != nil {
 		t.Fatal(err)
 	}
-	got, _ = s.GetAppConfig(ctx)
-	if got.WebhookSecret != "new" {
-		t.Fatalf("upsert did not overwrite: %s", got.WebhookSecret)
+
+	other := &AppConfig{
+		AppID: 666, Slug: "other-app", WebhookSecret: "other-secret",
+		PEM: []byte("OTHER-PEM"), ClientID: "Iv1.other", ClientSecret: "other-client",
+		BaseURL: "https://example.com",
+	}
+	if err := s.SaveAppConfig(ctx, other); !errors.Is(err, ErrAppConfigExists) {
+		t.Fatalf("second save err = %v, want ErrAppConfigExists", err)
+	}
+
+	got, err := s.GetAppConfig(ctx)
+	if err != nil || got == nil {
+		t.Fatalf("get: %v %v", got, err)
+	}
+	if got.AppID != 42 || got.Slug != "owner-app" || string(got.PEM) != "OWNER-PEM" ||
+		got.WebhookSecret != "owner-secret" || got.ClientID != "Iv1.owner" || got.ClientSecret != "owner-client" {
+		t.Fatalf("stored App changed after a refused save: %+v", got)
+	}
+}
+
+func TestSaveAppConfig_ReplacesWhenBaseURLChanged(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+
+	if err := s.SaveAppConfig(ctx, &AppConfig{
+		AppID: 42, Slug: "old-app", WebhookSecret: "old-secret",
+		PEM: []byte("OLD-PEM"), ClientID: "Iv1.old", ClientSecret: "old-client",
+		BaseURL: "https://old.example.com",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Age the row so the refreshed created_at is distinguishable.
+	if _, err := s.db.ExecContext(ctx, `UPDATE app_config SET created_at = '2020-01-01 00:00:00' WHERE id = 1`); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.SaveAppConfig(ctx, &AppConfig{
+		AppID: 43, Slug: "new-app", WebhookSecret: "new-secret",
+		PEM: []byte("NEW-PEM"), ClientID: "Iv1.new", ClientSecret: "new-client",
+		BaseURL: "https://new.example.com",
+	}); err != nil {
+		t.Fatalf("save after base URL change: %v", err)
+	}
+
+	got, err := s.GetAppConfig(ctx)
+	if err != nil || got == nil {
+		t.Fatalf("get: %v %v", got, err)
+	}
+	if got.AppID != 43 || got.Slug != "new-app" || string(got.PEM) != "NEW-PEM" ||
+		got.WebhookSecret != "new-secret" || got.ClientID != "Iv1.new" ||
+		got.ClientSecret != "new-client" || got.BaseURL != "https://new.example.com" {
+		t.Fatalf("row not replaced: %+v", got)
+	}
+	if time.Since(got.CreatedAt) > time.Hour {
+		t.Fatalf("created_at = %v, want it refreshed when the App is replaced", got.CreatedAt)
 	}
 }
 
