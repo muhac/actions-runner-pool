@@ -10,6 +10,7 @@ import (
 
 	"github.com/muhac/actions-runner-pool/internal/config"
 	"github.com/muhac/actions-runner-pool/internal/github"
+	"github.com/muhac/actions-runner-pool/internal/store"
 )
 
 type fakeConverter struct {
@@ -159,5 +160,86 @@ func TestCallback_ClearsStateCookie_NotSecureOnHTTPBaseURL(t *testing.T) {
 	}
 	if !cleared {
 		t.Errorf("state cookie not cleared (MaxAge<0); cookies=%v", rr.Result().Cookies())
+	}
+}
+
+// The reported takeover: with an App installed, a request that makes up
+// its own state and cookie must not be able to swap in another App.
+func TestCallback_AppAlreadyConfigured_409WithoutConvertOrSave(t *testing.T) {
+	st := seededStore(t, "OWNER-PEM")
+	before := st.snapshot()
+	conv := &fakeConverter{creds: &github.AppCredentials{
+		AppID: 666, Slug: "attacker-app", WebhookSecret: "attacker-secret",
+		PEM: []byte("ATTACKER-PEM"),
+	}}
+	h := &CallbackHandler{
+		Cfg:    &config.Config{BaseURL: before.BaseURL},
+		Store:  st,
+		GitHub: conv,
+	}
+
+	rr := doCallback(t, h, "attacker-code", "any", "any")
+
+	if rr.Code != http.StatusConflict {
+		t.Errorf("status = %d, want 409; body = %s", rr.Code, rr.Body.String())
+	}
+	if conv.calledWith != "" {
+		t.Errorf("ConvertCode called with %q; the code must not be exchanged once an App is configured", conv.calledWith)
+	}
+	if n := st.totalWrites(); n != 0 {
+		t.Errorf("store writes = %d, want 0", n)
+	}
+	after := st.snapshot()
+	if after.AppID != before.AppID || after.Slug != before.Slug ||
+		string(after.PEM) != string(before.PEM) || after.WebhookSecret != before.WebhookSecret {
+		t.Errorf("an unauthenticated callback replaced the installed App: %+v", after)
+	}
+}
+
+// BASE_URL migration: /setup offers a fresh App when the stored one was
+// created for another base URL, so the callback has to accept it.
+func TestCallback_BaseURLChanged_ReplacesApp(t *testing.T) {
+	st := &fakeStore{appConfig: &store.AppConfig{
+		AppID: 42, Slug: "old-app", BaseURL: "https://old.example.test",
+	}}
+	conv := &fakeConverter{creds: &github.AppCredentials{AppID: 43, Slug: "new-app"}}
+	h := newCallbackHandler(t, st, conv)
+
+	rr := doCallback(t, h, "the-code", "match", "match")
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rr.Code, rr.Body.String())
+	}
+	if st.saved == nil || st.saved.AppID != 43 || st.saved.BaseURL != "https://example.test" {
+		t.Errorf("SaveAppConfig got %+v", st.saved)
+	}
+}
+
+// The store's own guard can fire if another callback won the race between
+// this handler's check and its write.
+func TestCallback_SaveReportsExisting_409(t *testing.T) {
+	st := &fakeStore{saveErr: store.ErrAppConfigExists}
+	conv := &fakeConverter{creds: &github.AppCredentials{Slug: "x"}}
+	h := newCallbackHandler(t, st, conv)
+
+	rr := doCallback(t, h, "the-code", "match", "match")
+
+	if rr.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409", rr.Code)
+	}
+}
+
+func TestCallback_LoadAppConfigFails_500WithoutConvert(t *testing.T) {
+	st := &fakeStore{getErr: errors.New("disk on fire")}
+	conv := &fakeConverter{creds: &github.AppCredentials{Slug: "x"}}
+	h := newCallbackHandler(t, st, conv)
+
+	rr := doCallback(t, h, "the-code", "match", "match")
+
+	if rr.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", rr.Code)
+	}
+	if conv.calledWith != "" {
+		t.Errorf("ConvertCode called with %q after a store failure", conv.calledWith)
 	}
 }
