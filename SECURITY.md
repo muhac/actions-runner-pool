@@ -1,0 +1,34 @@
+# Security Policy
+
+## Reporting a vulnerability
+
+Please report security issues privately through GitHub:
+[Report a vulnerability](https://github.com/muhac/actions-runner-pool/security/advisories/new).
+
+Do not open a public issue or pull request for a suspected vulnerability.
+
+A useful report says which version or commit you tested, what an attacker
+needs (network access, credentials, configuration), and what they gain. A
+failing test or a short reproduction helps most.
+
+## Supported versions
+
+Fixes are released for the latest `v1` release only. The `ghcr.io/muhac/gharp:1`
+image tag follows it.
+
+## Deployment notes
+
+gharp starts GitHub Actions runners on the Docker host for the repositories
+its GitHub App is installed on. Whoever controls the stored App controls
+what runs on that host, so:
+
+- Complete `/setup` right after the first start. Until an App is stored,
+  `/setup` is open to anyone who can reach the server.
+- Set `ADMIN_TOKEN`. Without it the job, stats and metrics endpoints are
+  open, and so are the mutating endpoints once `ALLOW_ADMIN_EDIT=true`.
+- Only `/github/webhook` has to be reachable by GitHub. Everything else can
+  be restricted to your own network at the reverse proxy.
+- Install the App only on trusted private repositories.
+
+See [`docs/configuration.md`](docs/configuration.md) and
+[`docs/deploy.md`](docs/deploy.md).

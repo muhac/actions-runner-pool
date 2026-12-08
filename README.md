@@ -55,6 +55,11 @@ token in `.env`).
 Open `${BASE_URL}/setup` and click **Create GitHub App**. gharp drives
 the GitHub App Manifest flow and persists the credentials locally.
 
+> ⚠️ **Complete setup right after the first start.** `/setup` has no
+> authentication: until an App is stored, anyone who can reach
+> `BASE_URL` can finish the flow with an App of their own. After setup,
+> the stored App cannot be replaced through `/setup` or its callback.
+
 > ⚠️ **Don't rename the auto-generated App name on GitHub.**
 > gharp creates the App as `gharp-<hash>`; renaming it changes the slug,
 > which breaks the install link gharp renders on `/setup`.
