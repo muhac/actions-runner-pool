@@ -24,6 +24,8 @@ type CallbackHandler struct {
 	Cfg    *config.Config
 	Store  store.Store
 	GitHub codeConverter
+	// States must be the table the SetupHandler issues from.
+	States *SetupStates
 	Log    *slog.Logger
 }
 
@@ -58,6 +60,14 @@ func (h *CallbackHandler) Get(w http.ResponseWriter, r *http.Request) {
 	}
 	if subtle.ConstantTimeCompare([]byte(state), []byte(ck.Value)) != 1 {
 		http.Error(w, "state mismatch", http.StatusBadRequest)
+		return
+	}
+	// The comparison above only ties the request to the browser holding
+	// the cookie; both values are the caller's. Whether the flow is one
+	// this server started is decided here, after the cookie check so a
+	// mismatching request cannot use up someone else's state.
+	if !h.States.Consume(state) {
+		http.Error(w, "unknown or expired state; restart from /setup", http.StatusBadRequest)
 		return
 	}
 

@@ -33,7 +33,17 @@ func newCallbackHandler(t *testing.T, st *fakeStore, conv *fakeConverter) *Callb
 		Cfg:    &config.Config{BaseURL: "https://example.test"},
 		Store:  st,
 		GitHub: conv,
+		States: NewSetupStates(),
 	}
+}
+
+// doIssuedCallback sends a callback carrying a state this handler's own
+// table issued, in both the query and the cookie, as a browser that went
+// through /setup would.
+func doIssuedCallback(t *testing.T, h *CallbackHandler, code string) *httptest.ResponseRecorder {
+	t.Helper()
+	state := mustIssue(t, h.States)
+	return doCallback(t, h, code, state, state)
 }
 
 func doCallback(t *testing.T, h *CallbackHandler, code, queryState, cookieState string) *httptest.ResponseRecorder {
@@ -82,7 +92,7 @@ func TestCallback_HappyPath_SavesAndRenders(t *testing.T) {
 		PEM: []byte("PEM"), ClientID: "Iv1.x", ClientSecret: "sec",
 	}}
 	h := newCallbackHandler(t, st, conv)
-	rr := doCallback(t, h, "the-code", "match", "match")
+	rr := doIssuedCallback(t, h, "the-code")
 
 	if rr.Code != http.StatusOK {
 		t.Fatalf("status = %d, body = %s", rr.Code, rr.Body.String())
@@ -105,7 +115,7 @@ func TestCallback_ConvertCodeFails_500WithoutSave(t *testing.T) {
 	st := &fakeStore{}
 	conv := &fakeConverter{err: errors.New("upstream 503")}
 	h := newCallbackHandler(t, st, conv)
-	rr := doCallback(t, h, "the-code", "match", "match")
+	rr := doIssuedCallback(t, h, "the-code")
 	if rr.Code != http.StatusInternalServerError {
 		t.Fatalf("status = %d", rr.Code)
 	}
@@ -118,7 +128,7 @@ func TestCallback_SaveError_500(t *testing.T) {
 	st := &fakeStore{saveErr: errors.New("disk on fire")}
 	conv := &fakeConverter{creds: &github.AppCredentials{Slug: "x"}}
 	h := newCallbackHandler(t, st, conv)
-	rr := doCallback(t, h, "the-code", "match", "match")
+	rr := doIssuedCallback(t, h, "the-code")
 	if rr.Code != http.StatusInternalServerError {
 		t.Fatalf("status = %d", rr.Code)
 	}
@@ -127,7 +137,7 @@ func TestCallback_SaveError_500(t *testing.T) {
 func TestCallback_ClearsStateCookie(t *testing.T) {
 	conv := &fakeConverter{creds: &github.AppCredentials{Slug: "x"}}
 	h := newCallbackHandler(t, &fakeStore{}, conv)
-	rr := doCallback(t, h, "the-code", "match", "match")
+	rr := doIssuedCallback(t, h, "the-code")
 
 	cleared := false
 	for _, c := range rr.Result().Cookies() {
@@ -147,7 +157,7 @@ func TestCallback_ClearsStateCookie_NotSecureOnHTTPBaseURL(t *testing.T) {
 	conv := &fakeConverter{creds: &github.AppCredentials{Slug: "x"}}
 	h := newCallbackHandler(t, &fakeStore{}, conv)
 	h.Cfg.BaseURL = "http://example.test"
-	rr := doCallback(t, h, "the-code", "match", "match")
+	rr := doIssuedCallback(t, h, "the-code")
 
 	cleared := false
 	for _, c := range rr.Result().Cookies() {
@@ -176,6 +186,7 @@ func TestCallback_AppAlreadyConfigured_409WithoutConvertOrSave(t *testing.T) {
 		Cfg:    &config.Config{BaseURL: before.BaseURL},
 		Store:  st,
 		GitHub: conv,
+		States: NewSetupStates(),
 	}
 
 	rr := doCallback(t, h, "attacker-code", "any", "any")
@@ -205,7 +216,7 @@ func TestCallback_BaseURLChanged_ReplacesApp(t *testing.T) {
 	conv := &fakeConverter{creds: &github.AppCredentials{AppID: 43, Slug: "new-app"}}
 	h := newCallbackHandler(t, st, conv)
 
-	rr := doCallback(t, h, "the-code", "match", "match")
+	rr := doIssuedCallback(t, h, "the-code")
 
 	if rr.Code != http.StatusOK {
 		t.Fatalf("status = %d, body = %s", rr.Code, rr.Body.String())
@@ -222,7 +233,7 @@ func TestCallback_SaveReportsExisting_409(t *testing.T) {
 	conv := &fakeConverter{creds: &github.AppCredentials{Slug: "x"}}
 	h := newCallbackHandler(t, st, conv)
 
-	rr := doCallback(t, h, "the-code", "match", "match")
+	rr := doIssuedCallback(t, h, "the-code")
 
 	if rr.Code != http.StatusConflict {
 		t.Fatalf("status = %d, want 409", rr.Code)
@@ -234,12 +245,102 @@ func TestCallback_LoadAppConfigFails_500WithoutConvert(t *testing.T) {
 	conv := &fakeConverter{creds: &github.AppCredentials{Slug: "x"}}
 	h := newCallbackHandler(t, st, conv)
 
-	rr := doCallback(t, h, "the-code", "match", "match")
+	rr := doIssuedCallback(t, h, "the-code")
 
 	if rr.Code != http.StatusInternalServerError {
 		t.Fatalf("status = %d, want 500", rr.Code)
 	}
 	if conv.calledWith != "" {
 		t.Errorf("ConvertCode called with %q after a store failure", conv.calledWith)
+	}
+}
+
+// The cookie and the query agreeing proves nothing: both come from the
+// request. Only a state this server issued is accepted.
+func TestCallback_StateNotIssuedByServer_400WithoutConvert(t *testing.T) {
+	st := &fakeStore{}
+	conv := &fakeConverter{creds: &github.AppCredentials{AppID: 666, Slug: "attacker-app"}}
+	h := newCallbackHandler(t, st, conv)
+	mustIssue(t, h.States) // someone else's pending flow must not help
+
+	rr := doCallback(t, h, "attacker-code", "forged", "forged")
+
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400; body = %s", rr.Code, rr.Body.String())
+	}
+	if conv.calledWith != "" {
+		t.Errorf("ConvertCode called with %q for a state the server never issued", conv.calledWith)
+	}
+	if st.saved != nil {
+		t.Errorf("SaveAppConfig should not have been called: %+v", st.saved)
+	}
+}
+
+func TestCallback_StateIsSingleUse(t *testing.T) {
+	conv := &fakeConverter{err: errors.New("upstream 503")}
+	h := newCallbackHandler(t, &fakeStore{}, conv)
+	state := mustIssue(t, h.States)
+
+	if rr := doCallback(t, h, "the-code", state, state); rr.Code != http.StatusInternalServerError {
+		t.Fatalf("first use: status = %d, want 500 from the failed conversion", rr.Code)
+	}
+
+	conv.err = nil
+	conv.creds = &github.AppCredentials{Slug: "x"}
+	conv.calledWith = ""
+	rr := doCallback(t, h, "the-code", state, state)
+
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("second use: status = %d, want 400", rr.Code)
+	}
+	if conv.calledWith != "" {
+		t.Errorf("ConvertCode called on a reused state")
+	}
+}
+
+func TestCallback_ExpiredState_400(t *testing.T) {
+	conv := &fakeConverter{creds: &github.AppCredentials{Slug: "x"}}
+	h := newCallbackHandler(t, &fakeStore{}, conv)
+	clk := newFakeClock()
+	h.States.now = clk.now
+	state := mustIssue(t, h.States)
+	clk.advance(stateCookieTTL)
+
+	rr := doCallback(t, h, "the-code", state, state)
+
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", rr.Code)
+	}
+	if conv.calledWith != "" {
+		t.Errorf("ConvertCode called on an expired state")
+	}
+}
+
+// A mismatching request must not burn the state of the flow it guessed at.
+func TestCallback_CookieMismatchDoesNotConsumeState(t *testing.T) {
+	conv := &fakeConverter{creds: &github.AppCredentials{Slug: "x"}}
+	h := newCallbackHandler(t, &fakeStore{}, conv)
+	state := mustIssue(t, h.States)
+
+	if rr := doCallback(t, h, "the-code", state, "something-else"); rr.Code != http.StatusBadRequest {
+		t.Fatalf("mismatch: status = %d, want 400", rr.Code)
+	}
+	if rr := doCallback(t, h, "the-code", state, state); rr.Code != http.StatusOK {
+		t.Fatalf("legitimate callback after a mismatch: status = %d, want 200", rr.Code)
+	}
+}
+
+func TestCallback_NoStateTable_400(t *testing.T) {
+	conv := &fakeConverter{creds: &github.AppCredentials{Slug: "x"}}
+	h := newCallbackHandler(t, &fakeStore{}, conv)
+	h.States = nil
+
+	rr := doCallback(t, h, "the-code", "match", "match")
+
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", rr.Code)
+	}
+	if conv.calledWith != "" {
+		t.Errorf("ConvertCode called without a state table")
 	}
 }
