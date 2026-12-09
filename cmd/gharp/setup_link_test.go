@@ -1,6 +1,9 @@
 package main
 
 import (
+	"bytes"
+	"io"
+	"log/slog"
 	"strings"
 	"testing"
 
@@ -58,6 +61,26 @@ func TestSetupNotice_SilentOnceConfigured(t *testing.T) {
 		if msg, link := setupNotice(existing, base, "abc123", fromEnv); msg != "" || link != "" {
 			t.Errorf("fromEnv=%v: msg=%q link=%q, want both empty", fromEnv, msg, link)
 		}
+	}
+}
+
+// The generated token has no other way out of the process, so the notice
+// must not depend on LOG_LEVEL.
+func TestAnnounceSetup_PrintedWhateverTheLogLevel(t *testing.T) {
+	const link = "https://gharp.example.test/setup?token=abc123"
+	prev := slog.Default()
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError})))
+
+	var buf bytes.Buffer
+	announceSetup(&buf, "setup required", link)
+
+	got := buf.String()
+	if !strings.Contains(got, `setup_link="`+link+`"`) || !strings.Contains(got, "setup required") {
+		t.Errorf("notice missing from %q", got)
+	}
+	if !strings.Contains(got, "level=WARN") {
+		t.Errorf("notice %q is not formatted like the surrounding log lines", got)
 	}
 }
 

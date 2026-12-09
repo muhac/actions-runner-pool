@@ -87,7 +87,7 @@ func run() error {
 			log.Warn("BASE_URL drift detected", "details", msg)
 		}
 		if msg, link := setupNotice(existing, cfg.BaseURL, cfg.SetupToken, setupTokenFromEnv); link != "" {
-			log.Warn(msg, "setup_link", link)
+			announceSetup(os.Stderr, msg, link)
 		}
 	}
 

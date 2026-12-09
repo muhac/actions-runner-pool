@@ -126,6 +126,8 @@ setup link to its log on every start:
 docker logs gharp 2>&1 | grep setup_link
 ```
 
+The line is printed whatever `LOG_LEVEL` is set to.
+
 Open that link (`${BASE_URL}/setup?token=...`) and click **Create GitHub
 App**. gharp drives
 the GitHub App Manifest flow: GitHub generates the App, redirects back

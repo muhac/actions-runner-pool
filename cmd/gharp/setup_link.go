@@ -3,6 +3,8 @@ package main
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"io"
+	"log/slog"
 
 	"github.com/muhac/actions-runner-pool/internal/store"
 )
@@ -27,6 +29,14 @@ func setupLink(existing *store.AppConfig, baseURL, token string) string {
 		return ""
 	}
 	return baseURL + "/setup?token=" + token
+}
+
+// announceSetup writes the setup notice as a log line of its own instead of
+// going through the configured logger: with LOG_LEVEL=error a warning is
+// dropped, and for a generated token this line is the only way to learn it.
+func announceSetup(w io.Writer, msg, link string) {
+	slog.New(slog.NewTextHandler(w, &slog.HandlerOptions{Level: slog.LevelWarn})).
+		Warn(msg, "setup_link", link)
 }
 
 // setupNotice returns the startup log message and link telling the operator
