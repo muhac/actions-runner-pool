@@ -47,8 +47,23 @@ func setupFlowRouter(t *testing.T) (http.Handler, *store.SQLite, *atomic.Int32) 
 	t.Cleanup(func() { _ = st.Close() })
 
 	apiBase, conversions := fakeManifestAPI(t)
-	cfg := &config.Config{BaseURL: "https://gharp.example.test", GitHubAPIBase: apiBase}
-	return NewRouter(cfg, st, github.NewClient(cfg), nil, nil), st, conversions
+	return bootRouter(t, st, apiBase), st, conversions
+}
+
+// bootRouter builds a router the way main() does for one process lifetime:
+// the setup state key comes from the store.
+func bootRouter(t *testing.T, st *store.SQLite, apiBase string) http.Handler {
+	t.Helper()
+	key, err := st.GetOrCreateSetupStateKey(t.Context())
+	if err != nil {
+		t.Fatalf("setup state key: %v", err)
+	}
+	cfg := &config.Config{
+		BaseURL:       "https://gharp.example.test",
+		GitHubAPIBase: apiBase,
+		SetupStateKey: key,
+	}
+	return NewRouter(cfg, st, github.NewClient(cfg), nil, nil)
 }
 
 // startSetup opens /setup and returns the state cookie the browser would
@@ -146,11 +161,54 @@ func TestSetupFlow_InstalledAppCannotBeReplaced(t *testing.T) {
 	}
 }
 
+// GitHub has already created the App when the callback arrives. A restart
+// between /setup and the callback must not invalidate the flow, or that
+// App is stranded with credentials nobody can fetch.
+func TestSetupFlow_SurvivesRestartBetweenSetupAndCallback(t *testing.T) {
+	st, err := store.OpenSQLite("file:" + t.TempDir() + "/restart.db?_pragma=journal_mode(WAL)")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	apiBase, _ := fakeManifestAPI(t)
+
+	ck := startSetup(t, bootRouter(t, st, apiBase))
+	if ck == nil {
+		t.Fatal("GET /setup set no state cookie")
+	}
+
+	restarted := bootRouter(t, st, apiBase)
+	if code := callback(t, restarted, "owner-code", ck.Value, ck); code != http.StatusOK {
+		t.Fatalf("callback after restart: status=%d want 200", code)
+	}
+	if got := storedApp(t, st); got == nil || got.AppID != 42 {
+		t.Fatalf("stored App = %+v, want the one created through /setup", got)
+	}
+}
+
+// Unauthenticated /setup requests must not be able to break a setup that
+// is in progress.
+func TestSetupFlow_FloodOfSetupRequestsDoesNotBreakPendingSetup(t *testing.T) {
+	h, st, _ := setupFlowRouter(t)
+
+	ck := startSetup(t, h)
+	for range 2000 {
+		startSetup(t, h)
+	}
+
+	if code := callback(t, h, "owner-code", ck.Value, ck); code != http.StatusOK {
+		t.Fatalf("callback after flood: status=%d want 200", code)
+	}
+	if got := storedApp(t, st); got == nil || got.AppID != 42 {
+		t.Fatalf("stored App = %+v, want the one created through /setup", got)
+	}
+}
+
 // Before setup is complete, a request still needs a state that /setup
 // issued; agreeing query and cookie values are not enough.
 func TestSetupFlow_FreshInstanceRejectsStateItDidNotIssue(t *testing.T) {
 	h, st, conversions := setupFlowRouter(t)
-	startSetup(t, h) // a pending flow exists, but it is not the caller's
+	startSetup(t, h) // a flow is in progress, but it is not the caller's
 
 	forged := &http.Cookie{Name: "gharp_state", Value: "any"}
 	if code := callback(t, h, "attacker-code", "any", forged); code != http.StatusBadRequest {

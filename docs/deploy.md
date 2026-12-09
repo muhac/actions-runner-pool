@@ -137,9 +137,10 @@ state, even when the old App keeps working (for example after switching
 at once.
 
 If the callback fails after GitHub has created the App, reload the
-callback page to retry. If gharp restarted in between, or more than ten
-minutes passed, start again from `/setup` and delete the App the
-interrupted attempt left under GitHub's Developer settings.
+callback page to retry; this works across a gharp restart. If more than
+ten minutes have passed since you opened `/setup`, start again from
+`/setup` and delete the App the interrupted attempt left under GitHub's
+Developer settings.
 
 Only `/github/webhook` has to be reachable by GitHub's servers. `/setup`
 and `/github/app/callback` are visited by your own browser, so you can

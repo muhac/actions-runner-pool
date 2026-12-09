@@ -24,7 +24,7 @@ type CallbackHandler struct {
 	Cfg    *config.Config
 	Store  store.Store
 	GitHub codeConverter
-	// States must be the table the SetupHandler issues from.
+	// States must verify what the SetupHandler issues: same instance.
 	States *SetupStates
 	Log    *slog.Logger
 }
@@ -65,7 +65,7 @@ func (h *CallbackHandler) Get(w http.ResponseWriter, r *http.Request) {
 	// The comparison above only ties the request to the browser holding
 	// the cookie; both values are the caller's. Whether the flow is one
 	// this server started is decided here.
-	if !h.States.Pending(state) {
+	if !h.States.Valid(state) {
 		http.Error(w, "unknown or expired state; restart from /setup", http.StatusBadRequest)
 		return
 	}
@@ -110,12 +110,10 @@ func (h *CallbackHandler) Get(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Forgotten only now, not when it was checked, so that a failed
-	// exchange or write above can be retried by reloading the callback.
-	// After this point the configured-App check refuses any reuse.
-	h.States.Forget(state)
-
-	// Clear the state cookie — single-use.
+	// Clear the state cookie: the flow is over. The state itself stays
+	// valid until it expires, which is what lets a failed exchange or
+	// write above be retried by reloading the callback; now that the App
+	// is stored, the configured-App check refuses any reuse.
 	http.SetCookie(w, &http.Cookie{
 		Name:     stateCookie,
 		Value:    "",

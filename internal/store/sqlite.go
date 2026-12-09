@@ -116,6 +116,30 @@ func (s *SQLite) GetOrCreateInstanceID(ctx context.Context) (string, error) {
 	return uid, nil
 }
 
+// GetOrCreateSetupStateKey returns the secret that signs the state values
+// /setup hands out, generating and persisting 32 random bytes on first use.
+//
+// It is stored rather than generated per process so that a restart between
+// /setup and the callback does not invalidate a setup in progress: GitHub
+// has created the App by then, and its credentials can only be fetched
+// through that callback.
+func (s *SQLite) GetOrCreateSetupStateKey(ctx context.Context) ([]byte, error) {
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		return nil, fmt.Errorf("generate setup state key: %w", err)
+	}
+	// INSERT OR IGNORE then read back, so concurrent first calls agree on
+	// whichever key was stored first.
+	if _, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO setup_state_key (id, key) VALUES (1, ?)`, key); err != nil {
+		return nil, fmt.Errorf("insert setup state key: %w", err)
+	}
+	var stored []byte
+	if err := s.db.QueryRowContext(ctx, `SELECT key FROM setup_state_key WHERE id = 1`).Scan(&stored); err != nil {
+		return nil, fmt.Errorf("read setup state key: %w", err)
+	}
+	return stored, nil
+}
+
 // ErrNoAppConfig is returned by the per-field UpdateAppConfig* setters
 // when the single-row `app_config` table has not been initialised by
 // the manifest flow yet. The handlers map this to HTTP 409.

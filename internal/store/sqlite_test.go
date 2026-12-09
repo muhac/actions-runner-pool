@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"testing"
@@ -815,4 +816,62 @@ func itoa(n int64) string {
 		b[i] = '-'
 	}
 	return string(b[i:])
+}
+
+func TestGetOrCreateSetupStateKey_GeneratesAndPersists(t *testing.T) {
+	ctx := context.Background()
+	dsn := "file:" + t.TempDir() + "/key.db"
+
+	s, err := OpenSQLite(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := s.GetOrCreateSetupStateKey(ctx)
+	if err != nil {
+		t.Fatalf("first: %v", err)
+	}
+	if len(first) != 32 {
+		t.Fatalf("key length = %d, want 32", len(first))
+	}
+	second, err := s.GetOrCreateSetupStateKey(ctx)
+	if err != nil {
+		t.Fatalf("second: %v", err)
+	}
+	if !bytes.Equal(first, second) {
+		t.Fatal("key not stable across calls")
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// A restart must see the same key, or a setup in progress would be
+	// invalidated after GitHub has already created the App.
+	reopened, err := OpenSQLite(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	third, err := reopened.GetOrCreateSetupStateKey(ctx)
+	if err != nil {
+		t.Fatalf("after reopen: %v", err)
+	}
+	if !bytes.Equal(first, third) {
+		t.Fatal("key changed after reopening the database")
+	}
+}
+
+func TestGetOrCreateSetupStateKey_DistinctPerDB(t *testing.T) {
+	ctx := context.Background()
+	a, b := newStore(t), newStore(t)
+	keyA, err := a.GetOrCreateSetupStateKey(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyB, err := b.GetOrCreateSetupStateKey(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(keyA, keyB) {
+		t.Fatal("two fresh databases produced the same setup state key")
+	}
 }

@@ -141,7 +141,7 @@ func newSetupHandler(t *testing.T, baseURL string, st store.Store) *SetupHandler
 	return &SetupHandler{
 		Cfg:    &config.Config{BaseURL: baseURL},
 		Store:  st,
-		States: NewSetupStates(),
+		States: NewSetupStates(nil),
 	}
 }
 
@@ -199,8 +199,8 @@ func TestSetup_FreshInstall_RendersForm(t *testing.T) {
 	if !strings.Contains(body, "state="+stateCk.Value+`"`) {
 		t.Errorf("form state differs from the cookie state %q", stateCk.Value)
 	}
-	if !h.States.Pending(stateCk.Value) {
-		t.Errorf("state %q handed to the browser was not recorded on the server", stateCk.Value)
+	if !h.States.Valid(stateCk.Value) {
+		t.Errorf("state %q handed to the browser is not one this server accepts", stateCk.Value)
 	}
 }
 
@@ -244,9 +244,6 @@ func TestSetup_ConfiguredInstall_RendersInstallLink(t *testing.T) {
 			t.Errorf("should not set state cookie when already configured")
 		}
 	}
-	if n := len(h.States.pending); n != 0 {
-		t.Errorf("pending states = %d, want none issued when already configured", n)
-	}
 }
 
 func TestSetup_BaseURLMismatch_RendersForm(t *testing.T) {
@@ -274,7 +271,7 @@ func TestSetup_StoreError_500(t *testing.T) {
 	}
 }
 
-func TestSetup_NoStateTable_500(t *testing.T) {
+func TestSetup_NoSetupStates_500(t *testing.T) {
 	h := newSetupHandler(t, "https://example.test", &fakeStore{})
 	h.States = nil
 	rr := doGET(t, h.Get, "/setup")

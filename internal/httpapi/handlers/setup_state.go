@@ -1,104 +1,91 @@
 package handlers
 
 import (
+	"crypto/hmac"
 	"crypto/rand"
-	"encoding/hex"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/binary"
 	"errors"
-	"sync"
 	"time"
 )
 
-// maxPendingSetupStates bounds the table: /setup is reachable without
-// authentication, so the number of requests must not decide how much
-// memory the table holds.
-const maxPendingSetupStates = 1024
+const (
+	setupStateNonceLen   = 16
+	setupStatePayloadLen = setupStateNonceLen + 8 // nonce + expiry (unix seconds)
+)
 
-// SetupStates records the state values /setup has issued, so the callback
-// can tell a manifest flow this server started from one the caller made
-// up. The cookie alone cannot: the request supplies it together with the
-// query parameter it is compared against.
+// SetupStates issues the state values /setup hands out and tells the
+// callback whether a state is one this server issued. The cookie alone
+// cannot: the request supplies it together with the query parameter it is
+// compared against.
 //
-// States live in memory only, so a restart in the middle of a setup
-// invalidates it: the operator has to reload /setup, and delete the App
-// GitHub created for the interrupted attempt.
+// A state is a random nonce and an expiry, signed with a server-side key.
+// Nothing is stored per state. /setup is reachable without authentication,
+// so a table of issued states would be something its callers could fill up
+// or evict from, breaking a setup in progress.
+//
+// States are therefore not single-use: one stays valid until it expires,
+// which lets a callback that failed after GitHub created the App be
+// retried. Reuse after setup is refused by the configured-App check in the
+// callback, not here.
 type SetupStates struct {
-	mu      sync.Mutex
-	now     func() time.Time
-	pending map[string]time.Time // state → expiry
+	key []byte
+	now func() time.Time
 }
 
-// NewSetupStates returns an empty table. The setup and callback handlers
-// must share one instance.
-func NewSetupStates() *SetupStates {
-	return &SetupStates{now: time.Now, pending: make(map[string]time.Time)}
+// NewSetupStates returns a SetupStates that signs with key. The setup and
+// callback handlers must share one instance. An empty key is replaced by a
+// random one, which makes issued states die with the process.
+func NewSetupStates(key []byte) *SetupStates {
+	if len(key) == 0 {
+		key = make([]byte, sha256.Size)
+		// crypto/rand.Read does not fail on supported platforms; a
+		// predictable key would let anyone mint states, so do not run
+		// with one.
+		if _, err := rand.Read(key); err != nil {
+			panic("handlers: generate setup state key: " + err.Error())
+		}
+	}
+	return &SetupStates{key: append([]byte(nil), key...), now: time.Now}
 }
 
-// Issue generates a state, records it for stateCookieTTL and returns it.
+// Issue returns a new state, valid for stateCookieTTL.
 func (s *SetupStates) Issue() (string, error) {
 	if s == nil {
-		return "", errors.New("setup state table not configured")
+		return "", errors.New("setup states not configured")
 	}
-	state, err := randomState()
-	if err != nil {
+	payload := make([]byte, setupStatePayloadLen)
+	if _, err := rand.Read(payload[:setupStateNonceLen]); err != nil {
 		return "", err
 	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	now := s.now()
-	for k, expiry := range s.pending {
-		if !now.Before(expiry) {
-			delete(s.pending, k)
-		}
-	}
-	// When full, drop the entry closest to expiry rather than refuse.
-	// Refusing would let one burst of /setup requests block every setup
-	// for stateCookieTTL; evicting takes a flood sustained for as long as
-	// the operator is on GitHub's confirmation page to push their state
-	// out. Neither stops a determined flood: that needs /setup itself to
-	// be gated.
-	for len(s.pending) >= maxPendingSetupStates {
-		var oldest string
-		var oldestExpiry time.Time
-		for k, expiry := range s.pending {
-			if oldest == "" || expiry.Before(oldestExpiry) {
-				oldest, oldestExpiry = k, expiry
-			}
-		}
-		delete(s.pending, oldest)
-	}
-	s.pending[state] = now.Add(stateCookieTTL)
-	return state, nil
+	expiry := s.now().Add(stateCookieTTL).Unix()
+	binary.BigEndian.PutUint64(payload[setupStateNonceLen:], uint64(expiry))
+	return base64.RawURLEncoding.EncodeToString(append(payload, s.sign(payload)...)), nil
 }
 
-// Pending reports whether state was issued by this table and has not
-// expired. It leaves the state in place: GitHub has already created the
-// App when the callback runs, so a callback that fails after this check
-// must be able to retry with the same state.
-func (s *SetupStates) Pending(state string) bool {
-	if s == nil || state == "" {
+// Valid reports whether state was issued by a SetupStates holding the same
+// key and has not expired.
+func (s *SetupStates) Valid(state string) bool {
+	if s == nil {
 		return false
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	expiry, ok := s.pending[state]
-	return ok && s.now().Before(expiry)
+	// Strict rejects encodings whose trailing bits are not zero, so every
+	// accepted state has exactly one spelling.
+	raw, err := base64.RawURLEncoding.Strict().DecodeString(state)
+	if err != nil || len(raw) != setupStatePayloadLen+sha256.Size {
+		return false
+	}
+	payload, sig := raw[:setupStatePayloadLen], raw[setupStatePayloadLen:]
+	if !hmac.Equal(sig, s.sign(payload)) {
+		return false
+	}
+	expiry := int64(binary.BigEndian.Uint64(payload[setupStateNonceLen:]))
+	return s.now().Unix() < expiry
 }
 
-// Forget drops state once the setup it belongs to has completed.
-func (s *SetupStates) Forget(state string) {
-	if s == nil {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.pending, state)
-}
-
-func randomState() (string, error) {
-	b := make([]byte, 16)
-	if _, err := rand.Read(b); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(b), nil
+func (s *SetupStates) sign(payload []byte) []byte {
+	mac := hmac.New(sha256.New, s.key)
+	mac.Write(payload)
+	return mac.Sum(nil)
 }

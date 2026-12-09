@@ -32,7 +32,7 @@ const (
 type SetupHandler struct {
 	Cfg   *config.Config
 	Store store.Store
-	// States must be the table the CallbackHandler consumes from.
+	// States must be the instance the CallbackHandler verifies with.
 	States *SetupStates
 	Log    *slog.Logger
 }

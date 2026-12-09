@@ -23,7 +23,7 @@ func NewRouter(cfg *config.Config, st store.Store, gh *github.Client, sch *sched
 
 	mux.HandleFunc("GET /healthz", handlers.Health)
 
-	setupStates := handlers.NewSetupStates()
+	setupStates := handlers.NewSetupStates(cfg.SetupStateKey)
 	setup := &handlers.SetupHandler{Cfg: cfg, Store: st, States: setupStates, Log: log}
 	mux.HandleFunc("GET /setup", setup.Get)
 

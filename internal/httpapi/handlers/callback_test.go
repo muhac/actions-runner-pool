@@ -33,12 +33,12 @@ func newCallbackHandler(t *testing.T, st *fakeStore, conv *fakeConverter) *Callb
 		Cfg:    &config.Config{BaseURL: "https://example.test"},
 		Store:  st,
 		GitHub: conv,
-		States: NewSetupStates(),
+		States: NewSetupStates(nil),
 	}
 }
 
-// doIssuedCallback sends a callback carrying a state this handler's own
-// table issued, in both the query and the cookie, as a browser that went
+// doIssuedCallback sends a callback carrying a state this handler itself
+// issued, in both the query and the cookie, as a browser that went
 // through /setup would.
 func doIssuedCallback(t *testing.T, h *CallbackHandler, code string) *httptest.ResponseRecorder {
 	t.Helper()
@@ -186,7 +186,7 @@ func TestCallback_AppAlreadyConfigured_409WithoutConvertOrSave(t *testing.T) {
 		Cfg:    &config.Config{BaseURL: before.BaseURL},
 		Store:  st,
 		GitHub: conv,
-		States: NewSetupStates(),
+		States: NewSetupStates(nil),
 	}
 
 	rr := doCallback(t, h, "attacker-code", "any", "any")
@@ -261,9 +261,10 @@ func TestCallback_StateNotIssuedByServer_400WithoutConvert(t *testing.T) {
 	st := &fakeStore{}
 	conv := &fakeConverter{creds: &github.AppCredentials{AppID: 666, Slug: "attacker-app"}}
 	h := newCallbackHandler(t, st, conv)
-	mustIssue(t, h.States) // someone else's pending flow must not help
+	// Signed by a server, but not this one.
+	forged := mustIssue(t, NewSetupStates(nil))
 
-	rr := doCallback(t, h, "attacker-code", "forged", "forged")
+	rr := doCallback(t, h, "attacker-code", forged, forged)
 
 	if rr.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, want 400; body = %s", rr.Code, rr.Body.String())
@@ -321,16 +322,30 @@ func TestCallback_FailedAttemptCanBeRetriedWithTheSameState(t *testing.T) {
 	}
 }
 
-func TestCallback_StateForgottenOnceSetupCompletes(t *testing.T) {
-	conv := &fakeConverter{creds: &github.AppCredentials{Slug: "x"}}
-	h := newCallbackHandler(t, &fakeStore{}, conv)
+// A state stays valid until it expires, so what stops it from being used
+// again after setup is the configured-App check, not the state itself.
+func TestCallback_StateReusedAfterSetupCompletes_409(t *testing.T) {
+	st := &fakeStore{}
+	conv := &fakeConverter{creds: &github.AppCredentials{AppID: 42, Slug: "owner-app"}}
+	h := newCallbackHandler(t, st, conv)
 	state := mustIssue(t, h.States)
 
 	if rr := doCallback(t, h, "the-code", state, state); rr.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", rr.Code)
 	}
-	if h.States.Pending(state) {
-		t.Error("state still pending after the setup it belonged to completed")
+
+	conv.creds = &github.AppCredentials{AppID: 666, Slug: "attacker-app"}
+	conv.calledWith = ""
+	rr := doCallback(t, h, "attacker-code", state, state)
+
+	if rr.Code != http.StatusConflict {
+		t.Fatalf("reuse: status = %d, want 409", rr.Code)
+	}
+	if conv.calledWith != "" {
+		t.Errorf("ConvertCode called with %q on a reused state", conv.calledWith)
+	}
+	if st.appConfig.AppID != 42 {
+		t.Errorf("stored App replaced through a reused state: %+v", st.appConfig)
 	}
 }
 
@@ -352,21 +367,25 @@ func TestCallback_ExpiredState_400(t *testing.T) {
 	}
 }
 
-// A mismatching request must not burn the state of the flow it guessed at.
-func TestCallback_CookieMismatchDoesNotForgetState(t *testing.T) {
+// A valid state in the query is not enough: the request must also come
+// from the browser that /setup gave the cookie to.
+func TestCallback_ValidStateWithoutMatchingCookie_400(t *testing.T) {
 	conv := &fakeConverter{creds: &github.AppCredentials{Slug: "x"}}
 	h := newCallbackHandler(t, &fakeStore{}, conv)
 	state := mustIssue(t, h.States)
+	other := mustIssue(t, h.States)
 
-	if rr := doCallback(t, h, "the-code", state, "something-else"); rr.Code != http.StatusBadRequest {
-		t.Fatalf("mismatch: status = %d, want 400", rr.Code)
+	for _, cookie := range []string{"", "something-else", other} {
+		if rr := doCallback(t, h, "the-code", state, cookie); rr.Code != http.StatusBadRequest {
+			t.Errorf("cookie %q: status = %d, want 400", cookie, rr.Code)
+		}
 	}
-	if rr := doCallback(t, h, "the-code", state, state); rr.Code != http.StatusOK {
-		t.Fatalf("legitimate callback after a mismatch: status = %d, want 200", rr.Code)
+	if conv.calledWith != "" {
+		t.Errorf("ConvertCode called without a matching cookie")
 	}
 }
 
-func TestCallback_NoStateTable_400(t *testing.T) {
+func TestCallback_NoSetupStates_400(t *testing.T) {
 	conv := &fakeConverter{creds: &github.AppCredentials{Slug: "x"}}
 	h := newCallbackHandler(t, &fakeStore{}, conv)
 	h.States = nil
@@ -377,6 +396,6 @@ func TestCallback_NoStateTable_400(t *testing.T) {
 		t.Fatalf("status = %d, want 400", rr.Code)
 	}
 	if conv.calledWith != "" {
-		t.Errorf("ConvertCode called without a state table")
+		t.Errorf("ConvertCode called without a SetupStates")
 	}
 }

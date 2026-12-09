@@ -44,6 +44,11 @@ type Config struct {
 	// is responsible for populating this — Load() only reads the env
 	// override.
 	InstanceID string
+	// SetupStateKey signs the state values /setup hands out. main()
+	// populates it from the store so it survives restarts; Load() leaves
+	// it empty, in which case the router falls back to a key that lives
+	// only as long as the process.
+	SetupStateKey []byte
 	// ContainerNamePrefix is the *effective* prefix used by the
 	// scheduler when minting container names AND by the reconciler when
 	// scoping its sweeps. It is RunnerNamePrefix+InstanceID+"-" once
