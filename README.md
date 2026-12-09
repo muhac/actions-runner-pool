@@ -68,6 +68,12 @@ credentials locally.
 > access to its log, not just to its URL. The link changes on every
 > start. Once an App is stored, `/setup` shows the install link and needs
 > no token; a changed `BASE_URL` locks it again and prints a new link.
+>
+> To know the link in advance (provisioning scripts, no log access), set
+> `SETUP_TOKEN` to a random value of at least 32 characters, e.g.
+> `openssl rand -hex 32`. The link is then
+> `${BASE_URL}/setup?token=<SETUP_TOKEN>`, and the log shows it with a
+> placeholder instead of the token.
 
 > ⚠️ **Don't rename the auto-generated App name on GitHub.**
 > gharp creates the App as `gharp-<hash>`; renaming it changes the slug,

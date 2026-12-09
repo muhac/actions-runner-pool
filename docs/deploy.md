@@ -139,11 +139,21 @@ answers `403` with a locked page, so creating the App takes access to
 gharp's log, not just to its URL. The token is generated on every start
 and kept in memory only: after a restart, use the link from the new log.
 
+To choose the token yourself, set `SETUP_TOKEN` (at least 32 characters
+from `A-Z a-z 0-9 - . _ ~`; `openssl rand -hex 32` works). The link is
+then `${BASE_URL}/setup?token=<SETUP_TOKEN>` and stays the same across
+restarts, which suits provisioning scripts and hosts where the log is
+hard to reach. gharp logs that link with the literal placeholder
+`<SETUP_TOKEN>` and never prints the value. A fixed token is a standing
+secret: it becomes useful again whenever `BASE_URL` changes, so keep it
+out of shared files, or unset it once setup is complete.
+
 Once setup is complete, `/setup` shows the install link to anyone and
 `/github/app/callback` answers `409`, so the stored App cannot be
 replaced through them. Changing `BASE_URL` puts the instance back into
 the locked state: gharp logs a `BASE_URL drift` warning and a new setup
-link, and until someone opens that link the stored App stays in place.
+link (with `SETUP_TOKEN` set, the same link as before), and until someone
+opens it the stored App stays in place.
 
 If the callback fails after GitHub has created the App, reload the
 callback page to retry; this works across a gharp restart. If more than

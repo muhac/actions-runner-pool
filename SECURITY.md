@@ -24,7 +24,9 @@ what runs on that host, so:
 
 - Setting an instance up, or replacing its App after a `BASE_URL` change,
   takes the setup link gharp prints to its log. Treat that log as
-  sensitive until setup is complete.
+  sensitive until setup is complete. If you set `SETUP_TOKEN` instead,
+  the token stays out of the log but is a standing secret: it works
+  again whenever `BASE_URL` changes.
 - Set `ADMIN_TOKEN`. Without it the job, stats and metrics endpoints are
   open, and so are the mutating endpoints once `ALLOW_ADMIN_EDIT=true`.
 - Only `/github/webhook` has to be reachable by GitHub. Everything else can
