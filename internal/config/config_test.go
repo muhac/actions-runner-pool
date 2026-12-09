@@ -176,6 +176,74 @@ func TestLoad_InstanceID_Invalid(t *testing.T) {
 	}
 }
 
+func TestLoad_SetupToken_UnsetLeavesItToMain(t *testing.T) {
+	for _, v := range []string{"", "   "} {
+		withEnv(t, map[string]string{
+			"BASE_URL":    "https://example.test",
+			"SETUP_TOKEN": v,
+		}, func() {
+			cfg, err := Load()
+			if err != nil {
+				t.Fatalf("Load(%q): %v", v, err)
+			}
+			if cfg.SetupToken != "" {
+				t.Fatalf("SetupToken = %q, want empty", cfg.SetupToken)
+			}
+		})
+	}
+}
+
+func TestLoad_SetupToken_Valid(t *testing.T) {
+	const hex64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	tests := []struct{ env, want string }{
+		{hex64, hex64},
+		{"  " + hex64 + "\n", hex64},
+		{"AZaz09-._~AZaz09-._~AZaz09-._~xy", "AZaz09-._~AZaz09-._~AZaz09-._~xy"},
+	}
+	for _, tt := range tests {
+		withEnv(t, map[string]string{
+			"BASE_URL":    "https://example.test",
+			"SETUP_TOKEN": tt.env,
+		}, func() {
+			cfg, err := Load()
+			if err != nil {
+				t.Fatalf("Load(%q): %v", tt.env, err)
+			}
+			if cfg.SetupToken != tt.want {
+				t.Fatalf("SetupToken = %q, want %q", cfg.SetupToken, tt.want)
+			}
+		})
+	}
+}
+
+func TestLoad_SetupToken_Invalid(t *testing.T) {
+	tests := []struct{ name, env string }{
+		{"too short", "0123456789abcdef0123456789abcde"},
+		{"plus would decode as a space", "0123456789abcdef0123456789abcdef+"},
+		{"slash", "0123456789abcdef0123456789abcdef/"},
+		{"base64 padding", "0123456789abcdef0123456789abcdef="},
+		{"ampersand", "0123456789abcdef&0123456789abcdef"},
+		{"inner space", "0123456789abcdef 0123456789abcdef"},
+		{"non-ascii", "0123456789abcdef0123456789abcdefé"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			withEnv(t, map[string]string{
+				"BASE_URL":    "https://example.test",
+				"SETUP_TOKEN": tt.env,
+			}, func() {
+				_, err := Load()
+				if err == nil || !strings.Contains(err.Error(), "SETUP_TOKEN") {
+					t.Fatalf("want SETUP_TOKEN validation error, got: %v", err)
+				}
+				if strings.Contains(err.Error(), tt.env) {
+					t.Fatalf("error echoes the secret: %v", err)
+				}
+			})
+		})
+	}
+}
+
 func TestLoad_RunnerCommandInvalidJSON(t *testing.T) {
 	withEnv(t, map[string]string{
 		"BASE_URL":       "https://example.test",

@@ -22,6 +22,10 @@ services:
       # Empty value = no auth, dashboard fully open. Must be set on any
       # internet-reachable deployment.
       ADMIN_TOKEN: "${ADMIN_TOKEN:-}"
+      # Optional fixed token for the setup link (/setup?token=...). Empty
+      # = gharp generates one on every start and prints the link to its
+      # log.
+      SETUP_TOKEN: "${SETUP_TOKEN:-}"
       # Optional: run a periodic maintenance command (e.g. to prune Docker
       # storage). Both variables must be set together to enable the feature.
       # MAINTENANCE_COMMAND: '["docker","system","prune","-f","--volumes"]'
