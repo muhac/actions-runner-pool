@@ -71,10 +71,24 @@ func run() error {
 		"instance_id", cfg.InstanceID,
 		"container_name_prefix", cfg.ContainerNamePrefix)
 
+	setupTokenFromEnv := cfg.SetupToken != ""
+	if !setupTokenFromEnv {
+		setupToken, err := newSetupToken()
+		if err != nil {
+			return err
+		}
+		cfg.SetupToken = setupToken
+	}
+
 	if existing, err := st.GetAppConfig(context.Background()); err != nil {
 		log.Warn("could not load app_config for BASE_URL drift check", "err", err)
-	} else if warn, msg := checkBaseURLDrift(existing, cfg.BaseURL); warn {
-		log.Warn("BASE_URL drift detected", "details", msg)
+	} else {
+		if warn, msg := checkBaseURLDrift(existing, cfg.BaseURL); warn {
+			log.Warn("BASE_URL drift detected", "details", msg)
+		}
+		if msg, link := setupNotice(existing, cfg.BaseURL, cfg.SetupToken, setupTokenFromEnv); link != "" {
+			announceSetup(os.Stderr, msg, link)
+		}
 	}
 
 	gh := github.NewClient(cfg)

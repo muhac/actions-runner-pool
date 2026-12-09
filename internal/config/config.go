@@ -21,6 +21,11 @@ import (
 // runtime failure into a clear startup error.
 var instanceIDPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
 
+// setupTokenPattern is the URL-unreserved charset, so an operator-chosen
+// SETUP_TOKEN can be pasted after "?token=" as is. Standard base64 is
+// rejected on purpose: its "+" would arrive as a space and never match.
+var setupTokenPattern = regexp.MustCompile(`^[A-Za-z0-9._~-]{32,}$`)
+
 // Config holds the application configuration loaded from environment variables.
 type Config struct {
 	Port        string
@@ -49,6 +54,13 @@ type Config struct {
 	// it empty, in which case the router falls back to a key that lives
 	// only as long as the process.
 	SetupStateKey []byte
+	// SetupToken is what /setup requires in its `token` query parameter
+	// before it starts a manifest flow. Load() reads SETUP_TOKEN; when
+	// that is unset main() generates a fresh one on every start and
+	// prints the resulting link to the log. Either way, creating or
+	// replacing the App takes more than reaching the URL. Empty locks
+	// /setup for everyone.
+	SetupToken string
 	// ContainerNamePrefix is the *effective* prefix used by the
 	// scheduler when minting container names AND by the reconciler when
 	// scoping its sweeps. It is RunnerNamePrefix+InstanceID+"-" once
@@ -133,6 +145,7 @@ func Load() (*Config, error) {
 		BaseURL:              strings.TrimRight(os.Getenv("BASE_URL"), "/"),
 		StoreDSN:             envOr("STORE_DSN", "file:gharp.db?_pragma=journal_mode(WAL)"),
 		AdminToken:           strings.TrimSpace(os.Getenv("ADMIN_TOKEN")),
+		SetupToken:           strings.TrimSpace(os.Getenv("SETUP_TOKEN")),
 		RunnerImage:          envOr("RUNNER_IMAGE", "myoung34/github-runner:latest"),
 		RunnerNamePrefix:     envOr("RUNNER_NAME_PREFIX", "gharp-"),
 		InstanceID:           strings.TrimSpace(os.Getenv("GHARP_INSTANCE_ID")),
@@ -186,6 +199,12 @@ func Load() (*Config, error) {
 		// rather than wait for `docker run` to fail on the first dispatch
 		// with an opaque "invalid container name" error.
 		return nil, fmt.Errorf("GHARP_INSTANCE_ID %q must match %s (docker container-name charset)", c.InstanceID, instanceIDPattern)
+	}
+
+	if c.SetupToken != "" && !setupTokenPattern.MatchString(c.SetupToken) {
+		// The value is a secret, so the error describes the rule instead
+		// of echoing what was set.
+		return nil, errors.New("SETUP_TOKEN must be at least 32 characters from A-Z a-z 0-9 - . _ ~ (try `openssl rand -hex 32`), or unset to have gharp generate one on every start")
 	}
 
 	if u, err := url.Parse(c.GitHubAPIBase); err != nil || u.Scheme == "" || u.Host == "" {

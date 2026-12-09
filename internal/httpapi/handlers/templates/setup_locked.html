@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>gharp · Setup</title>
+  <link rel="icon" href="https://zany.sh/favicon.svg?emoji=🪉">
+  <link rel="stylesheet" href="/css/pico.green.min.css">
+  <style>
+    main.container { max-width: 720px; padding-block: 2rem; }
+    header.brand { margin-bottom: 1.5rem; }
+    header.brand h1 { margin: 0; font-size: 1.6rem; font-weight: 700; }
+    header.brand h1 small {
+      color: var(--pico-muted-color);
+      font-weight: 400;
+      font-size: 1rem;
+      margin-left: 0.5rem;
+    }
+  </style>
+</head>
+<body>
+  <main class="container">
+    <header class="brand">
+      <h1>gharp <small>setup link required</small></h1>
+    </header>
+
+    <article>
+      <p>No GitHub App is configured for <code>{{.BaseURL}}</code> yet. To
+         create one, open the setup link: this page with the setup token
+         added.</p>
+
+      <p>If you set <code>SETUP_TOKEN</code>, the link is:</p>
+      <pre><code>{{.BaseURL}}/setup?token=&lt;SETUP_TOKEN&gt;</code></pre>
+
+      <p>Otherwise gharp generated a token when it started and printed the
+         link to its log. Look for the line containing
+         <code>setup_link=</code>, for example:</p>
+      <pre><code>docker logs gharp 2>&amp;1 | grep setup_link</code></pre>
+
+      <small>
+        A generated link is different on every start and stops working when
+        gharp restarts. If you cannot find it, restart gharp and read the
+        log again.
+      </small>
+    </article>
+  </main>
+</body>
+</html>
