@@ -396,6 +396,13 @@ func TestSetup_ConfiguredInstall_IgnoresToken(t *testing.T) {
 	if strings.Contains(rr.Body.String(), `name="manifest"`) {
 		t.Errorf("manifest form offered although an App is configured")
 	}
+	headers := rr.Result().Header
+	if got := headers.Get("Referrer-Policy"); got != "no-referrer" {
+		t.Errorf("Referrer-Policy = %q, want no-referrer", got)
+	}
+	if got := headers.Get("Cache-Control"); got != "no-store" {
+		t.Errorf("Cache-Control = %q, want no-store", got)
+	}
 	for _, c := range rr.Result().Cookies() {
 		if c.Name == stateCookie {
 			t.Errorf("state cookie issued although an App is configured")

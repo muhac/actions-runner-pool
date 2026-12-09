@@ -44,6 +44,10 @@ type SetupHandler struct {
 // Otherwise renders the manifest creation form, but only for a request that
 // carries the setup token from the startup log; anyone else gets the locked page.
 func (h *SetupHandler) Get(w http.ResponseWriter, r *http.Request) {
+	// A bookmarked setup URL can still carry the token after installation.
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+
 	existing, err := h.Store.GetAppConfig(r.Context())
 	if err != nil {
 		h.logError("load app config", err)
@@ -63,10 +67,6 @@ func (h *SetupHandler) Get(w http.ResponseWriter, r *http.Request) {
 		h.renderLocked(w)
 		return
 	}
-	// The URL of this page carries the token: keep it out of caches and
-	// out of the Referer sent along with the form post to GitHub.
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Referrer-Policy", "no-referrer")
 
 	state, err := h.States.Issue()
 	if err != nil {
@@ -116,7 +116,6 @@ func (h *SetupHandler) tokenMatches(got string) bool {
 
 func (h *SetupHandler) renderLocked(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusForbidden)
 	if err := setupLockedTmpl.Execute(w, struct{ BaseURL string }{h.Cfg.BaseURL}); err != nil {
 		h.logError("render setup_locked template", err)
