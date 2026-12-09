@@ -62,25 +62,35 @@ func bootRouter(t *testing.T, st *store.SQLite, apiBase string) http.Handler {
 		BaseURL:       "https://gharp.example.test",
 		GitHubAPIBase: apiBase,
 		SetupStateKey: key,
+		SetupToken:    flowSetupToken,
 	}
 	return NewRouter(cfg, st, github.NewClient(cfg), nil, nil)
 }
 
-// startSetup opens /setup and returns the state cookie the browser would
-// hold, or nil when the page did not start a flow.
+const flowSetupToken = "fedcba9876543210fedcba9876543210"
+
+// startSetup opens the setup link from gharp's log, as the operator would,
+// and returns the state cookie the browser would hold, or nil when the
+// page did not start a flow.
 func startSetup(t *testing.T, h http.Handler) *http.Cookie {
 	t.Helper()
-	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/setup", nil))
-	if rr.Code != http.StatusOK {
-		t.Fatalf("GET /setup: status=%d body=%s", rr.Code, rr.Body.String())
+	code, ck := getSetup(t, h, "/setup?token="+flowSetupToken)
+	if code != http.StatusOK {
+		t.Fatalf("GET /setup with the setup token: status=%d", code)
 	}
+	return ck
+}
+
+func getSetup(t *testing.T, h http.Handler, target string) (int, *http.Cookie) {
+	t.Helper()
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, target, nil))
 	for _, c := range rr.Result().Cookies() {
 		if c.Name == "gharp_state" {
-			return c
+			return rr.Code, c
 		}
 	}
-	return nil
+	return rr.Code, nil
 }
 
 func callback(t *testing.T, h http.Handler, code, state string, cookie *http.Cookie) int {
@@ -219,5 +229,77 @@ func TestSetupFlow_FreshInstanceRejectsStateItDidNotIssue(t *testing.T) {
 	}
 	if n := conversions.Load(); n != 0 {
 		t.Errorf("manifest conversions = %d, want 0", n)
+	}
+}
+
+// The window this closes: on an instance with no App, whoever reached
+// /setup first could complete the flow with an App of their own. Without
+// the token from the log there is no state to get, and without a state the
+// callback refuses.
+func TestSetupFlow_FreshInstanceCannotBeClaimedWithoutTheToken(t *testing.T) {
+	h, st, conversions := setupFlowRouter(t)
+
+	for _, target := range []string{"/setup", "/setup?token=", "/setup?token=ffffffffffffffffffffffffffffffff"} {
+		code, ck := getSetup(t, h, target)
+		if code != http.StatusForbidden {
+			t.Errorf("GET %s: status=%d want 403", target, code)
+		}
+		if ck != nil {
+			t.Errorf("GET %s: issued state %q without the token", target, ck.Value)
+		}
+	}
+
+	forged := &http.Cookie{Name: "gharp_state", Value: "any"}
+	if code := callback(t, h, "attacker-code", "any", forged); code != http.StatusBadRequest {
+		t.Errorf("callback without an issued state: status=%d want 400", code)
+	}
+	if got := storedApp(t, st); got != nil {
+		t.Fatalf("an App was stored without the setup token: %+v", got)
+	}
+	if n := conversions.Load(); n != 0 {
+		t.Errorf("manifest conversions = %d, want 0", n)
+	}
+
+	// The operator, holding the token, is not affected.
+	ck := startSetup(t, h)
+	if code := callback(t, h, "owner-code", ck.Value, ck); code != http.StatusOK {
+		t.Fatalf("operator callback: status=%d want 200", code)
+	}
+}
+
+// After a BASE_URL change the stored App may keep working (http to https,
+// for one), so nothing tells the operator that setup is open again. It must
+// take the token to replace that App.
+func TestSetupFlow_BaseURLChangeNeedsTheTokenToReplaceTheApp(t *testing.T) {
+	h, st, conversions := setupFlowRouter(t)
+	if err := st.SaveAppConfig(t.Context(), &store.AppConfig{
+		AppID: 42, Slug: "owner-app", WebhookSecret: "owner-secret",
+		PEM: []byte("OWNER-PEM"), ClientID: "Iv1.owner",
+		BaseURL: "http://gharp.example.test",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if code, ck := getSetup(t, h, "/setup"); code != http.StatusForbidden || ck != nil {
+		t.Fatalf("GET /setup without the token after a BASE_URL change: status=%d cookie=%v, want 403 and none", code, ck)
+	}
+	forged := &http.Cookie{Name: "gharp_state", Value: "any"}
+	if code := callback(t, h, "attacker-code", "any", forged); code != http.StatusBadRequest {
+		t.Errorf("callback without an issued state: status=%d want 400", code)
+	}
+	if got := storedApp(t, st); got == nil || got.AppID != 42 || string(got.PEM) != "OWNER-PEM" {
+		t.Fatalf("stored App replaced without the setup token: %+v", got)
+	}
+	if n := conversions.Load(); n != 0 {
+		t.Errorf("manifest conversions = %d, want 0", n)
+	}
+
+	// The documented migration still works for the token holder.
+	ck := startSetup(t, h)
+	if code := callback(t, h, "attacker-code", ck.Value, ck); code != http.StatusOK {
+		t.Fatalf("callback with the token holder's state: status=%d want 200", code)
+	}
+	if got := storedApp(t, st); got == nil || got.AppID != 666 || got.BaseURL != "https://gharp.example.test" {
+		t.Fatalf("App not replaced for the new BASE_URL: %+v", got)
 	}
 }

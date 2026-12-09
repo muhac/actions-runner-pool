@@ -71,10 +71,22 @@ func run() error {
 		"instance_id", cfg.InstanceID,
 		"container_name_prefix", cfg.ContainerNamePrefix)
 
+	setupToken, err := newSetupToken()
+	if err != nil {
+		return err
+	}
+	cfg.SetupToken = setupToken
+
 	if existing, err := st.GetAppConfig(context.Background()); err != nil {
 		log.Warn("could not load app_config for BASE_URL drift check", "err", err)
-	} else if warn, msg := checkBaseURLDrift(existing, cfg.BaseURL); warn {
-		log.Warn("BASE_URL drift detected", "details", msg)
+	} else {
+		if warn, msg := checkBaseURLDrift(existing, cfg.BaseURL); warn {
+			log.Warn("BASE_URL drift detected", "details", msg)
+		}
+		if link := setupLink(existing, cfg.BaseURL, cfg.SetupToken); link != "" {
+			log.Warn("setup required: open the setup link in your browser; it is valid until gharp restarts",
+				"setup_link", link)
+		}
 	}
 
 	gh := github.NewClient(cfg)

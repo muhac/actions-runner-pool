@@ -136,10 +136,15 @@ func (f *fakeStore) UpdateRunnerStatusByName(_ context.Context, runnerName, stat
 	return nil
 }
 
+const testSetupToken = "0123456789abcdef0123456789abcdef"
+
+// setupURL is /setup as the link in gharp's startup log spells it.
+const setupURL = "/setup?token=" + testSetupToken
+
 func newSetupHandler(t *testing.T, baseURL string, st store.Store) *SetupHandler {
 	t.Helper()
 	return &SetupHandler{
-		Cfg:    &config.Config{BaseURL: baseURL},
+		Cfg:    &config.Config{BaseURL: baseURL, SetupToken: testSetupToken},
 		Store:  st,
 		States: NewSetupStates(nil),
 	}
@@ -155,7 +160,7 @@ func doGET(t *testing.T, h http.HandlerFunc, target string) *httptest.ResponseRe
 
 func TestSetup_FreshInstall_RendersForm(t *testing.T) {
 	h := newSetupHandler(t, "https://example.test", &fakeStore{})
-	rr := doGET(t, h.Get, "/setup")
+	rr := doGET(t, h.Get, setupURL)
 
 	if rr.Code != http.StatusOK {
 		t.Fatalf("status = %d, body = %s", rr.Code, rr.Body.String())
@@ -206,7 +211,7 @@ func TestSetup_FreshInstall_RendersForm(t *testing.T) {
 
 func TestSetup_HTTPSCookieIsSecure(t *testing.T) {
 	h := newSetupHandler(t, "https://example.test", &fakeStore{})
-	rr := doGET(t, h.Get, "/setup")
+	rr := doGET(t, h.Get, setupURL)
 	for _, c := range rr.Result().Cookies() {
 		if c.Name == stateCookie && !c.Secure {
 			t.Errorf("state cookie should be Secure when BaseURL is https")
@@ -216,7 +221,7 @@ func TestSetup_HTTPSCookieIsSecure(t *testing.T) {
 
 func TestSetup_HTTPCookieNotSecure(t *testing.T) {
 	h := newSetupHandler(t, "http://localhost:8080", &fakeStore{})
-	rr := doGET(t, h.Get, "/setup")
+	rr := doGET(t, h.Get, setupURL)
 	for _, c := range rr.Result().Cookies() {
 		if c.Name == stateCookie && c.Secure {
 			t.Errorf("state cookie should NOT be Secure for plain http BaseURL")
@@ -252,7 +257,7 @@ func TestSetup_BaseURLMismatch_RendersForm(t *testing.T) {
 		Slug: "old-app", BaseURL: "https://old.example.test",
 	}}
 	h := newSetupHandler(t, "https://example.test", st)
-	rr := doGET(t, h.Get, "/setup")
+	rr := doGET(t, h.Get, setupURL)
 
 	if rr.Code != http.StatusOK {
 		t.Fatal(rr.Code)
@@ -274,8 +279,126 @@ func TestSetup_StoreError_500(t *testing.T) {
 func TestSetup_NoSetupStates_500(t *testing.T) {
 	h := newSetupHandler(t, "https://example.test", &fakeStore{})
 	h.States = nil
-	rr := doGET(t, h.Get, "/setup")
+	rr := doGET(t, h.Get, setupURL)
 	if rr.Code != http.StatusInternalServerError {
 		t.Fatalf("status = %d, want 500", rr.Code)
+	}
+}
+
+// With no App stored, /setup must not start a manifest flow for a caller
+// who cannot show the token from gharp's startup log.
+func TestSetup_FreshInstall_WithoutValidToken_403Locked(t *testing.T) {
+	tests := []struct {
+		name   string
+		target string
+	}{
+		{"no token", "/setup"},
+		{"empty token", "/setup?token="},
+		{"wrong token", "/setup?token=ffffffffffffffffffffffffffffffff"},
+		{"prefix of the token", "/setup?token=" + testSetupToken[:len(testSetupToken)-1]},
+		{"token with a suffix", "/setup?token=" + testSetupToken + "0"},
+		{"token in another parameter", "/setup?state=" + testSetupToken},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newSetupHandler(t, "https://example.test", &fakeStore{})
+			rr := doGET(t, h.Get, tt.target)
+
+			if rr.Code != http.StatusForbidden {
+				t.Fatalf("status = %d, want 403; body = %s", rr.Code, rr.Body.String())
+			}
+			body := rr.Body.String()
+			if strings.Contains(body, `name="manifest"`) || strings.Contains(body, "settings/apps/new") {
+				t.Errorf("locked page offers the manifest form; body=%s", body)
+			}
+			if !strings.Contains(body, "log") {
+				t.Errorf("locked page does not point the operator at the log; body=%s", body)
+			}
+			if strings.Contains(body, testSetupToken) {
+				t.Errorf("locked page leaks the setup token")
+			}
+			for _, c := range rr.Result().Cookies() {
+				if c.Name == stateCookie {
+					t.Errorf("state cookie issued without a valid token")
+				}
+			}
+		})
+	}
+}
+
+// BASE_URL drift reopens setup; it must be locked the same way, also when
+// the App stored for the old URL still works.
+func TestSetup_BaseURLMismatch_WithoutToken_403Locked(t *testing.T) {
+	st := &fakeStore{appConfig: &store.AppConfig{
+		Slug: "old-app", BaseURL: "http://example.test",
+	}}
+	h := newSetupHandler(t, "https://example.test", st)
+	rr := doGET(t, h.Get, "/setup")
+
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403", rr.Code)
+	}
+	if strings.Contains(rr.Body.String(), `name="manifest"`) {
+		t.Errorf("manifest form offered without the token after a BASE_URL change")
+	}
+	for _, c := range rr.Result().Cookies() {
+		if c.Name == stateCookie {
+			t.Errorf("state cookie issued without a valid token")
+		}
+	}
+}
+
+// A handler wired without a token must lock setup for everyone rather
+// than treat the empty string as a match.
+func TestSetup_NoTokenConfigured_LockedForEveryone(t *testing.T) {
+	for _, target := range []string{"/setup", "/setup?token="} {
+		h := newSetupHandler(t, "https://example.test", &fakeStore{})
+		h.Cfg.SetupToken = ""
+		rr := doGET(t, h.Get, target)
+		if rr.Code != http.StatusForbidden {
+			t.Errorf("%s: status = %d, want 403", target, rr.Code)
+		}
+	}
+}
+
+// The form page is reached through a URL that carries the token. It must
+// not be cached, and the hop to GitHub must not carry the URL along.
+func TestSetup_FormPage_DoesNotLeakTheToken(t *testing.T) {
+	h := newSetupHandler(t, "https://example.test", &fakeStore{})
+	rr := doGET(t, h.Get, setupURL)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rr.Code, rr.Body.String())
+	}
+	if got := rr.Header().Get("Referrer-Policy"); got != "no-referrer" {
+		t.Errorf("Referrer-Policy = %q, want no-referrer", got)
+	}
+	if got := rr.Header().Get("Cache-Control"); got != "no-store" {
+		t.Errorf("Cache-Control = %q, want no-store", got)
+	}
+	if strings.Contains(rr.Body.String(), testSetupToken) {
+		t.Errorf("form page embeds the setup token")
+	}
+}
+
+// Once an App is configured the page shows nothing but the install link,
+// so it needs no token, and a token must not change what it does.
+func TestSetup_ConfiguredInstall_IgnoresToken(t *testing.T) {
+	st := &fakeStore{appConfig: &store.AppConfig{
+		Slug: "gharp-test", BaseURL: "https://example.test",
+	}}
+	h := newSetupHandler(t, "https://example.test", st)
+	rr := doGET(t, h.Get, setupURL)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status = %d", rr.Code)
+	}
+	if strings.Contains(rr.Body.String(), `name="manifest"`) {
+		t.Errorf("manifest form offered although an App is configured")
+	}
+	for _, c := range rr.Result().Cookies() {
+		if c.Name == stateCookie {
+			t.Errorf("state cookie issued although an App is configured")
+		}
 	}
 }

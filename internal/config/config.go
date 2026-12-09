@@ -49,6 +49,12 @@ type Config struct {
 	// it empty, in which case the router falls back to a key that lives
 	// only as long as the process.
 	SetupStateKey []byte
+	// SetupToken is what /setup requires in its `token` query parameter
+	// before it starts a manifest flow. main() generates a fresh one on
+	// every start and prints the resulting link to the log, so only
+	// someone who can read the log can create or replace the App. Empty
+	// (the value Load() leaves) locks /setup for everyone.
+	SetupToken string
 	// ContainerNamePrefix is the *effective* prefix used by the
 	// scheduler when minting container names AND by the reconciler when
 	// scoping its sweeps. It is RunnerNamePrefix+InstanceID+"-" once
