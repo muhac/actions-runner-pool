@@ -1,9 +1,7 @@
 package handlers
 
 import (
-	"crypto/rand"
 	"embed"
-	"encoding/hex"
 	"encoding/json"
 	"html/template"
 	"log/slog"
@@ -34,7 +32,9 @@ const (
 type SetupHandler struct {
 	Cfg   *config.Config
 	Store store.Store
-	Log   *slog.Logger
+	// States must be the instance the CallbackHandler verifies with.
+	States *SetupStates
+	Log    *slog.Logger
 }
 
 // Get renders the setup page or completion page depending on installation state.
@@ -53,7 +53,7 @@ func (h *SetupHandler) Get(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	state, err := randomState()
+	state, err := h.States.Issue()
 	if err != nil {
 		h.logError("generate state", err)
 		http.Error(w, "internal server error", http.StatusInternalServerError)
@@ -108,12 +108,4 @@ func (h *SetupHandler) logError(msg string, err error) {
 	if h.Log != nil {
 		h.Log.Error(msg, "error", err)
 	}
-}
-
-func randomState() (string, error) {
-	b := make([]byte, 16)
-	if _, err := rand.Read(b); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(b), nil
 }

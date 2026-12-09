@@ -56,6 +56,11 @@ func run() error {
 		}
 		cfg.InstanceID = id
 	}
+	setupStateKey, err := st.GetOrCreateSetupStateKey(context.Background())
+	if err != nil {
+		return err
+	}
+	cfg.SetupStateKey = setupStateKey
 	// Effective prefix scopes both scheduler-minted container names and
 	// reconciler sweeps. Two gharps sharing a docker daemon each pick a
 	// distinct instance id from their own store, so neither's sweep

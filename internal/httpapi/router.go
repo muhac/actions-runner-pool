@@ -23,7 +23,8 @@ func NewRouter(cfg *config.Config, st store.Store, gh *github.Client, sch *sched
 
 	mux.HandleFunc("GET /healthz", handlers.Health)
 
-	setup := &handlers.SetupHandler{Cfg: cfg, Store: st, Log: log}
+	setupStates := handlers.NewSetupStates(cfg.SetupStateKey)
+	setup := &handlers.SetupHandler{Cfg: cfg, Store: st, States: setupStates, Log: log}
 	mux.HandleFunc("GET /setup", setup.Get)
 
 	jobs := &handlers.JobsHandler{Cfg: cfg, Store: st, Scheduler: sch, Log: log}
@@ -38,7 +39,7 @@ func NewRouter(cfg *config.Config, st store.Store, gh *github.Client, sch *sched
 	metrics := handlers.NewMetricsHandler(cfg, st, log)
 	mux.HandleFunc("GET /metrics", metrics.Get)
 
-	cb := &handlers.CallbackHandler{Cfg: cfg, Store: st, GitHub: gh, Log: log}
+	cb := &handlers.CallbackHandler{Cfg: cfg, Store: st, GitHub: gh, States: setupStates, Log: log}
 	mux.HandleFunc("GET /github/app/callback", cb.Get)
 
 	appCfgHandler := &handlers.AppConfigHandler{Cfg: cfg, Store: st, Log: log}

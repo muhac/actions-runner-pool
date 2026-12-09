@@ -4,6 +4,9 @@ import "context"
 
 // Store defines the interface for persisting job, runner, and app configuration.
 type Store interface {
+	// SaveAppConfig stores the App created by /setup. Returns
+	// store.ErrAppConfigExists, without writing, if an App is already
+	// stored for the same base URL.
 	SaveAppConfig(ctx context.Context, cfg *AppConfig) error
 	GetAppConfig(ctx context.Context) (*AppConfig, error)
 	// Rotation setters: each updates a single app_config column,

@@ -1,7 +1,9 @@
 package store
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"testing"
 	"time"
 )
@@ -95,13 +97,75 @@ func TestSaveAndGetAppConfig(t *testing.T) {
 		t.Fatalf("round-trip mismatch: %+v", got)
 	}
 
-	cfg.WebhookSecret = "new"
-	if err := s.SaveAppConfig(ctx, cfg); err != nil {
+}
+
+func TestSaveAppConfig_RefusesOverwriteForSameBaseURL(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+
+	owner := &AppConfig{
+		AppID: 42, Slug: "owner-app", WebhookSecret: "owner-secret",
+		PEM: []byte("OWNER-PEM"), ClientID: "Iv1.owner", ClientSecret: "owner-client",
+		BaseURL: "https://example.com",
+	}
+	if err := s.SaveAppConfig(ctx, owner); err != nil {
 		t.Fatal(err)
 	}
-	got, _ = s.GetAppConfig(ctx)
-	if got.WebhookSecret != "new" {
-		t.Fatalf("upsert did not overwrite: %s", got.WebhookSecret)
+
+	other := &AppConfig{
+		AppID: 666, Slug: "other-app", WebhookSecret: "other-secret",
+		PEM: []byte("OTHER-PEM"), ClientID: "Iv1.other", ClientSecret: "other-client",
+		BaseURL: "https://example.com",
+	}
+	if err := s.SaveAppConfig(ctx, other); !errors.Is(err, ErrAppConfigExists) {
+		t.Fatalf("second save err = %v, want ErrAppConfigExists", err)
+	}
+
+	got, err := s.GetAppConfig(ctx)
+	if err != nil || got == nil {
+		t.Fatalf("get: %v %v", got, err)
+	}
+	if got.AppID != 42 || got.Slug != "owner-app" || string(got.PEM) != "OWNER-PEM" ||
+		got.WebhookSecret != "owner-secret" || got.ClientID != "Iv1.owner" || got.ClientSecret != "owner-client" {
+		t.Fatalf("stored App changed after a refused save: %+v", got)
+	}
+}
+
+func TestSaveAppConfig_ReplacesWhenBaseURLChanged(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+
+	if err := s.SaveAppConfig(ctx, &AppConfig{
+		AppID: 42, Slug: "old-app", WebhookSecret: "old-secret",
+		PEM: []byte("OLD-PEM"), ClientID: "Iv1.old", ClientSecret: "old-client",
+		BaseURL: "https://old.example.com",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Age the row so the refreshed created_at is distinguishable.
+	if _, err := s.db.ExecContext(ctx, `UPDATE app_config SET created_at = '2020-01-01 00:00:00' WHERE id = 1`); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.SaveAppConfig(ctx, &AppConfig{
+		AppID: 43, Slug: "new-app", WebhookSecret: "new-secret",
+		PEM: []byte("NEW-PEM"), ClientID: "Iv1.new", ClientSecret: "new-client",
+		BaseURL: "https://new.example.com",
+	}); err != nil {
+		t.Fatalf("save after base URL change: %v", err)
+	}
+
+	got, err := s.GetAppConfig(ctx)
+	if err != nil || got == nil {
+		t.Fatalf("get: %v %v", got, err)
+	}
+	if got.AppID != 43 || got.Slug != "new-app" || string(got.PEM) != "NEW-PEM" ||
+		got.WebhookSecret != "new-secret" || got.ClientID != "Iv1.new" ||
+		got.ClientSecret != "new-client" || got.BaseURL != "https://new.example.com" {
+		t.Fatalf("row not replaced: %+v", got)
+	}
+	if time.Since(got.CreatedAt) > time.Hour {
+		t.Fatalf("created_at = %v, want it refreshed when the App is replaced", got.CreatedAt)
 	}
 }
 
@@ -752,4 +816,62 @@ func itoa(n int64) string {
 		b[i] = '-'
 	}
 	return string(b[i:])
+}
+
+func TestGetOrCreateSetupStateKey_GeneratesAndPersists(t *testing.T) {
+	ctx := context.Background()
+	dsn := "file:" + t.TempDir() + "/key.db"
+
+	s, err := OpenSQLite(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := s.GetOrCreateSetupStateKey(ctx)
+	if err != nil {
+		t.Fatalf("first: %v", err)
+	}
+	if len(first) != 32 {
+		t.Fatalf("key length = %d, want 32", len(first))
+	}
+	second, err := s.GetOrCreateSetupStateKey(ctx)
+	if err != nil {
+		t.Fatalf("second: %v", err)
+	}
+	if !bytes.Equal(first, second) {
+		t.Fatal("key not stable across calls")
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// A restart must see the same key, or a setup in progress would be
+	// invalidated after GitHub has already created the App.
+	reopened, err := OpenSQLite(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	third, err := reopened.GetOrCreateSetupStateKey(ctx)
+	if err != nil {
+		t.Fatalf("after reopen: %v", err)
+	}
+	if !bytes.Equal(first, third) {
+		t.Fatal("key changed after reopening the database")
+	}
+}
+
+func TestGetOrCreateSetupStateKey_DistinctPerDB(t *testing.T) {
+	ctx := context.Background()
+	a, b := newStore(t), newStore(t)
+	keyA, err := a.GetOrCreateSetupStateKey(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyB, err := b.GetOrCreateSetupStateKey(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(keyA, keyB) {
+		t.Fatal("two fresh databases produced the same setup state key")
+	}
 }

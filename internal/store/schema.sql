@@ -4,6 +4,12 @@ CREATE TABLE IF NOT EXISTS instance (
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
+CREATE TABLE IF NOT EXISTS setup_state_key (
+  id         INTEGER PRIMARY KEY CHECK (id = 1),
+  key        BLOB    NOT NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
 CREATE TABLE IF NOT EXISTS app_config (
   id              INTEGER PRIMARY KEY CHECK (id = 1),
   app_id          INTEGER NOT NULL,

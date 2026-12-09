@@ -139,8 +139,9 @@ func (f *fakeStore) UpdateRunnerStatusByName(_ context.Context, runnerName, stat
 func newSetupHandler(t *testing.T, baseURL string, st store.Store) *SetupHandler {
 	t.Helper()
 	return &SetupHandler{
-		Cfg:   &config.Config{BaseURL: baseURL},
-		Store: st,
+		Cfg:    &config.Config{BaseURL: baseURL},
+		Store:  st,
+		States: NewSetupStates(nil),
 	}
 }
 
@@ -194,6 +195,12 @@ func TestSetup_FreshInstall_RendersForm(t *testing.T) {
 	}
 	if stateCk.Value == "" || len(stateCk.Value) < 16 {
 		t.Errorf("state cookie value too short: %q", stateCk.Value)
+	}
+	if !strings.Contains(body, "state="+stateCk.Value+`"`) {
+		t.Errorf("form state differs from the cookie state %q", stateCk.Value)
+	}
+	if !h.States.Valid(stateCk.Value) {
+		t.Errorf("state %q handed to the browser is not one this server accepts", stateCk.Value)
 	}
 }
 
@@ -258,6 +265,15 @@ func TestSetup_BaseURLMismatch_RendersForm(t *testing.T) {
 func TestSetup_StoreError_500(t *testing.T) {
 	st := &fakeStore{getErr: errors.New("disk on fire")}
 	h := newSetupHandler(t, "https://example.test", st)
+	rr := doGET(t, h.Get, "/setup")
+	if rr.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", rr.Code)
+	}
+}
+
+func TestSetup_NoSetupStates_500(t *testing.T) {
+	h := newSetupHandler(t, "https://example.test", &fakeStore{})
+	h.States = nil
 	rr := doGET(t, h.Get, "/setup")
 	if rr.Code != http.StatusInternalServerError {
 		t.Fatalf("status = %d, want 500", rr.Code)

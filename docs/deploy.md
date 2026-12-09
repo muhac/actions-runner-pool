@@ -126,6 +126,26 @@ private key, webhook secret, and client secret in `app_config`. Then
 click the install link gharp renders, choose the repos (or "All
 repositories"), and submit.
 
+Do this right after the first start. `/setup` has no authentication:
+until an App is stored, anyone who can reach `BASE_URL` can complete the
+flow with an App of their own. Once setup is complete, `/setup` only
+shows the install link and `/github/app/callback` answers `409`, so the
+stored App cannot be replaced through them. The same open window returns
+if you change `BASE_URL` and leave the instance in the `BASE_URL drift`
+state, even when the old App keeps working (for example after switching
+`http://` to `https://`): treat a drift warning as something to resolve
+at once.
+
+If the callback fails after GitHub has created the App, reload the
+callback page to retry; this works across a gharp restart. If more than
+ten minutes have passed since you opened `/setup`, start again from
+`/setup` and delete the App the interrupted attempt left under GitHub's
+Developer settings.
+
+Only `/github/webhook` has to be reachable by GitHub's servers. `/setup`
+and `/github/app/callback` are visited by your own browser, so you can
+restrict them to your network at the reverse proxy.
+
 For the underlying flow and the security caveats, see
 [`architecture.md` § 5](architecture.md).
 
