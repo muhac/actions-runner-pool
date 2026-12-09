@@ -44,17 +44,22 @@ func mustIssue(t *testing.T, s *SetupStates) string {
 	return state
 }
 
-func TestSetupStates_IssuedStateIsAcceptedOnce(t *testing.T) {
+func TestSetupStates_IssuedStateIsPendingUntilForgotten(t *testing.T) {
 	s := NewSetupStates()
 	state := mustIssue(t, s)
 	if len(state) < 32 {
 		t.Fatalf("state %q shorter than 128 bits of hex", state)
 	}
-	if !s.Consume(state) {
-		t.Fatal("first Consume of an issued state = false, want true")
+	// Checking must not use the state up: a callback whose code exchange
+	// failed has to be retryable.
+	for i := range 2 {
+		if !s.Pending(state) {
+			t.Fatalf("Pending check %d of an issued state = false, want true", i+1)
+		}
 	}
-	if s.Consume(state) {
-		t.Fatal("second Consume of the same state = true, want false (single-use)")
+	s.Forget(state)
+	if s.Pending(state) {
+		t.Fatal("state still pending after Forget")
 	}
 }
 
@@ -69,8 +74,8 @@ func TestSetupStates_RejectsStatesItDidNotIssue(t *testing.T) {
 	s := NewSetupStates()
 	mustIssue(t, s)
 	for _, state := range []string{"", "any", "0123456789abcdef0123456789abcdef"} {
-		if s.Consume(state) {
-			t.Errorf("Consume(%q) = true for a state that was never issued", state)
+		if s.Pending(state) {
+			t.Errorf("Pending(%q) = true for a state that was never issued", state)
 		}
 	}
 }
@@ -80,13 +85,13 @@ func TestSetupStates_Expiry(t *testing.T) {
 
 	fresh := mustIssue(t, s)
 	clk.advance(stateCookieTTL - time.Second)
-	if !s.Consume(fresh) {
+	if !s.Pending(fresh) {
 		t.Fatal("state rejected one second before its TTL")
 	}
 
 	stale := mustIssue(t, s)
 	clk.advance(stateCookieTTL)
-	if s.Consume(stale) {
+	if s.Pending(stale) {
 		t.Fatal("state accepted at its TTL, want it expired")
 	}
 }
@@ -107,10 +112,10 @@ func TestSetupStates_BoundedAndEvictsOldest(t *testing.T) {
 	if n := len(s.pending); n > maxPendingSetupStates {
 		t.Fatalf("pending states = %d, want at most %d", n, maxPendingSetupStates)
 	}
-	if s.Consume(oldest) {
+	if s.Pending(oldest) {
 		t.Error("oldest state survived although the table was full")
 	}
-	if !s.Consume(newest) {
+	if !s.Pending(newest) {
 		t.Error("newest state was not kept")
 	}
 }
@@ -130,9 +135,10 @@ func TestSetupStates_IssueDropsExpiredEntries(t *testing.T) {
 // A handler wired without a state table must fail closed.
 func TestSetupStates_NilReceiver(t *testing.T) {
 	var s *SetupStates
-	if s.Consume("anything") {
+	if s.Pending("anything") {
 		t.Error("nil SetupStates accepted a state")
 	}
+	s.Forget("anything") // must not panic
 	if _, err := s.Issue(); err == nil {
 		t.Error("nil SetupStates issued a state without error")
 	}
@@ -151,10 +157,11 @@ func TestSetupStates_ConcurrentUse(t *testing.T) {
 					t.Errorf("Issue: %v", err)
 					return
 				}
-				if !s.Consume(state) {
+				if !s.Pending(state) {
 					t.Errorf("issued state %q not accepted", state)
 					return
 				}
+				s.Forget(state)
 			}
 		}()
 	}

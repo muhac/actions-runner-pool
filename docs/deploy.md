@@ -132,7 +132,14 @@ flow with an App of their own. Once setup is complete, `/setup` only
 shows the install link and `/github/app/callback` answers `409`, so the
 stored App cannot be replaced through them. The same open window returns
 if you change `BASE_URL` and leave the instance in the `BASE_URL drift`
-state.
+state, even when the old App keeps working (for example after switching
+`http://` to `https://`): treat a drift warning as something to resolve
+at once.
+
+If the callback fails after GitHub has created the App, reload the
+callback page to retry. If gharp restarted in between, or more than ten
+minutes passed, start again from `/setup` and delete the App the
+interrupted attempt left under GitHub's Developer settings.
 
 Only `/github/webhook` has to be reachable by GitHub's servers. `/setup`
 and `/github/app/callback` are visited by your own browser, so you can

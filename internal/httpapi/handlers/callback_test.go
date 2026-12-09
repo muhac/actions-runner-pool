@@ -276,25 +276,61 @@ func TestCallback_StateNotIssuedByServer_400WithoutConvert(t *testing.T) {
 	}
 }
 
-func TestCallback_StateIsSingleUse(t *testing.T) {
-	conv := &fakeConverter{err: errors.New("upstream 503")}
+// GitHub has already created the App by the time the callback runs. If the
+// code exchange or the write fails, reloading the callback URL must be able
+// to retry; otherwise the App is stranded on GitHub with credentials nobody
+// can fetch.
+func TestCallback_FailedAttemptCanBeRetriedWithTheSameState(t *testing.T) {
+	tests := []struct {
+		name string
+		fail func(st *fakeStore, conv *fakeConverter)
+		heal func(st *fakeStore, conv *fakeConverter)
+	}{
+		{
+			name: "code exchange fails",
+			fail: func(_ *fakeStore, conv *fakeConverter) { conv.err = errors.New("upstream 503") },
+			heal: func(_ *fakeStore, conv *fakeConverter) { conv.err = nil },
+		},
+		{
+			name: "store write fails",
+			fail: func(st *fakeStore, _ *fakeConverter) { st.saveErr = errors.New("disk on fire") },
+			heal: func(st *fakeStore, _ *fakeConverter) { st.saveErr = nil },
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			st := &fakeStore{}
+			conv := &fakeConverter{creds: &github.AppCredentials{AppID: 42, Slug: "gharp-test"}}
+			h := newCallbackHandler(t, st, conv)
+			state := mustIssue(t, h.States)
+
+			tt.fail(st, conv)
+			if rr := doCallback(t, h, "the-code", state, state); rr.Code != http.StatusInternalServerError {
+				t.Fatalf("failing attempt: status = %d, want 500", rr.Code)
+			}
+
+			tt.heal(st, conv)
+			rr := doCallback(t, h, "the-code", state, state)
+			if rr.Code != http.StatusOK {
+				t.Fatalf("retry: status = %d, want 200; body = %s", rr.Code, rr.Body.String())
+			}
+			if st.saved == nil || st.saved.AppID != 42 {
+				t.Errorf("retry did not store the App: %+v", st.saved)
+			}
+		})
+	}
+}
+
+func TestCallback_StateForgottenOnceSetupCompletes(t *testing.T) {
+	conv := &fakeConverter{creds: &github.AppCredentials{Slug: "x"}}
 	h := newCallbackHandler(t, &fakeStore{}, conv)
 	state := mustIssue(t, h.States)
 
-	if rr := doCallback(t, h, "the-code", state, state); rr.Code != http.StatusInternalServerError {
-		t.Fatalf("first use: status = %d, want 500 from the failed conversion", rr.Code)
+	if rr := doCallback(t, h, "the-code", state, state); rr.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rr.Code)
 	}
-
-	conv.err = nil
-	conv.creds = &github.AppCredentials{Slug: "x"}
-	conv.calledWith = ""
-	rr := doCallback(t, h, "the-code", state, state)
-
-	if rr.Code != http.StatusBadRequest {
-		t.Fatalf("second use: status = %d, want 400", rr.Code)
-	}
-	if conv.calledWith != "" {
-		t.Errorf("ConvertCode called on a reused state")
+	if h.States.Pending(state) {
+		t.Error("state still pending after the setup it belonged to completed")
 	}
 }
 
@@ -317,7 +353,7 @@ func TestCallback_ExpiredState_400(t *testing.T) {
 }
 
 // A mismatching request must not burn the state of the flow it guessed at.
-func TestCallback_CookieMismatchDoesNotConsumeState(t *testing.T) {
+func TestCallback_CookieMismatchDoesNotForgetState(t *testing.T) {
 	conv := &fakeConverter{creds: &github.AppCredentials{Slug: "x"}}
 	h := newCallbackHandler(t, &fakeStore{}, conv)
 	state := mustIssue(t, h.States)

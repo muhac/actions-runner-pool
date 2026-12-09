@@ -64,9 +64,8 @@ func (h *CallbackHandler) Get(w http.ResponseWriter, r *http.Request) {
 	}
 	// The comparison above only ties the request to the browser holding
 	// the cookie; both values are the caller's. Whether the flow is one
-	// this server started is decided here, after the cookie check so a
-	// mismatching request cannot use up someone else's state.
-	if !h.States.Consume(state) {
+	// this server started is decided here.
+	if !h.States.Pending(state) {
 		http.Error(w, "unknown or expired state; restart from /setup", http.StatusBadRequest)
 		return
 	}
@@ -110,6 +109,11 @@ func (h *CallbackHandler) Get(w http.ResponseWriter, r *http.Request) {
 			h.Log.Info("github app stored", "app_id", creds.AppID, "slug", creds.Slug)
 		}
 	}
+
+	// Forgotten only now, not when it was checked, so that a failed
+	// exchange or write above can be retried by reloading the callback.
+	// After this point the configured-App check refuses any reuse.
+	h.States.Forget(state)
 
 	// Clear the state cookie — single-use.
 	http.SetCookie(w, &http.Cookie{

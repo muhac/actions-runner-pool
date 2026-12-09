@@ -199,7 +199,7 @@ func TestSetup_FreshInstall_RendersForm(t *testing.T) {
 	if !strings.Contains(body, "state="+stateCk.Value+`"`) {
 		t.Errorf("form state differs from the cookie state %q", stateCk.Value)
 	}
-	if !h.States.Consume(stateCk.Value) {
+	if !h.States.Pending(stateCk.Value) {
 		t.Errorf("state %q handed to the browser was not recorded on the server", stateCk.Value)
 	}
 }

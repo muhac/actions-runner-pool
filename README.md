@@ -58,7 +58,9 @@ the GitHub App Manifest flow and persists the credentials locally.
 > ⚠️ **Complete setup right after the first start.** `/setup` has no
 > authentication: until an App is stored, anyone who can reach
 > `BASE_URL` can finish the flow with an App of their own. After setup,
-> the stored App cannot be replaced through `/setup` or its callback.
+> the stored App cannot be replaced through `/setup` or its callback,
+> as long as `BASE_URL` stays the value the App was created with: a
+> changed `BASE_URL` reopens `/setup` to everyone until you re-run it.
 
 > ⚠️ **Don't rename the auto-generated App name on GitHub.**
 > gharp creates the App as `gharp-<hash>`; renaming it changes the slug,
