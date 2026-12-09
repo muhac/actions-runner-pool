@@ -317,7 +317,7 @@ A GitHub App is the only sane way to:
 - Mint short-lived installation tokens per repo on demand.
 - Get `administration: write` permission to register/unregister runners.
 
-We use the **GitHub App Manifest Flow** to bootstrap. On first run, the user visits `/setup`, clicks a button, and GitHub round-trips the freshly-created App credentials back to `/github/app/callback`. We persist them in sqlite. No manual copy-paste of App ID, webhook secret, or private key.
+We use the **GitHub App Manifest Flow** to bootstrap. On first run, the user opens the setup link gharp printed to its log (`/setup?token=...`), clicks a button, and GitHub round-trips the freshly-created App credentials back to `/github/app/callback`. We persist them in sqlite. No manual copy-paste of App ID, webhook secret, or private key.
 
 #### Why a manifest flow at all
 
@@ -331,7 +331,9 @@ sequenceDiagram
     participant G as gharp
     participant H as GitHub
 
-    U->>G: 1) GET /setup
+    Note over G: On start: print the setup link\n(/setup?token=...) to the log
+    U->>G: 1) GET /setup?token=...
+    Note over G: Check the setup token
     G-->>U: Render setup.html\n(pre-filled manifest JSON + random state cookie)
     Note over G: Sign the state with a server-side key
 
@@ -382,13 +384,14 @@ POSTed in step 2 as form-data:
 - **The `pem` is sensitive.** It signs JWTs that mint installation tokens — anyone with the pem can act as the App. Minimum: file permissions 0600, never logged, never returned in HTTP responses. Future hardening: KMS / external secret store.
 - **`state` has to be verifiable by the server, not only by the browser.** Step 1 generates a random nonce with a ten-minute expiry, signs both with a key kept in sqlite (`setup_state_key`) and sets the result as a cookie. Step 4 requires the query value to match the cookie *and* to carry a valid, unexpired signature. The cookie alone proves nothing: the request supplies it together with the value it is compared against, so a caller who never visited `/setup` can send any matching pair. States are signed rather than stored because `/setup` is unauthenticated: a table of issued states is something its callers could fill up or evict from. The key is persisted so a restart between steps 1 and 4 does not strand the App GitHub created in step 3.
 - **The callback is not authenticated, so it must not be able to replace a configured App.** Once `app_config` holds an App for the current `BASE_URL`, `/setup` stops issuing states and the callback answers `409` before exchanging the code. `SaveAppConfig` repeats the condition inside its SQL statement. Credentials of the configured App change only through `PATCH /admin/app-config`.
-- **Until setup completes, the instance belongs to whoever completes it.** `/setup` is open to anyone who can reach the server, both on a fresh instance and after a `BASE_URL` change. Finish setup right after first start, and do not leave an instance in the `BASE_URL drift` state.
+- **Starting the flow takes a token from the log, because nothing else separates the operator from any other visitor.** `/setup` and the callback cannot sit behind `ADMIN_TOKEN`: they are plain browser navigations, and the token is optional anyway. So `main()` generates a 128-bit setup token on every start and, while no App is configured for the current `BASE_URL`, logs `BASE_URL/setup?token=...`. `/setup` issues a state only to a request carrying that token and answers `403` otherwise. The callback needs no check of its own: it accepts only a signed state, and a state can now only be obtained with the token. This covers the fresh instance and the `BASE_URL` drift case alike, including a drift under which the old App keeps working. The token is not persisted: a restart invalidates the old link and prints a new one, while a state already issued stays valid because its signing key is persisted.
 - **`BASE_URL` must be reachable from GitHub.** Local dev needs ngrok / Cloudflare Tunnel / Tailscale Funnel. Document this prominently in the Quick Start.
 - **The App is created but not yet installed.** Step 5 (user clicks "Install") is a separate flow. Don't assume `app_config` row implies a working setup — also check `installations` is non-empty.
 
 #### Where this lives in code
 
-- `internal/httpapi/handlers/setup.go` — `GET /setup` checks `app_config`, renders the form with manifest + state.
+- `cmd/gharp/setup_link.go` — generates the per-process setup token and the link logged at startup.
+- `internal/httpapi/handlers/setup.go` — `GET /setup` checks `app_config` and the setup token, renders the form with manifest + state (or the locked page).
 - `internal/httpapi/handlers/setup_state.go` — `SetupStates`, which signs the states `/setup` issues and verifies them for the callback.
 - `internal/github/manifest.go` — `BuildManifest(baseURL) Manifest` and `ConvertCode(ctx, code) (*AppCredentials, error)`.
 - `internal/httpapi/handlers/callback.go` — `GET /github/app/callback`: refuse if an App is already configured, verify state, call `github.ConvertCode`, write `app_config`, render `setup_done.html` with the install link `https://github.com/apps/<slug>/installations/new`.

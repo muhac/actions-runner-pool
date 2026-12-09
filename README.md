@@ -52,15 +52,22 @@ token in `.env`).
 
 ### 2. Create the GitHub App
 
-Open `${BASE_URL}/setup` and click **Create GitHub App**. gharp drives
-the GitHub App Manifest flow and persists the credentials locally.
+While no App is configured, gharp prints a setup link to its log on
+every start:
 
-> ⚠️ **Complete setup right after the first start.** `/setup` has no
-> authentication: until an App is stored, anyone who can reach
-> `BASE_URL` can finish the flow with an App of their own. After setup,
-> the stored App cannot be replaced through `/setup` or its callback,
-> as long as `BASE_URL` stays the value the App was created with: a
-> changed `BASE_URL` reopens `/setup` to everyone until you re-run it.
+```bash
+docker logs gharp 2>&1 | grep setup_link
+```
+
+Open that link (`${BASE_URL}/setup?token=...`) and click **Create GitHub
+App**. gharp drives the GitHub App Manifest flow and persists the
+credentials locally.
+
+> ⚠️ **Only the setup link can create or replace the App.** `/setup`
+> without the token shows a locked page, so setting an instance up takes
+> access to its log, not just to its URL. The link changes on every
+> start. Once an App is stored, `/setup` shows the install link and needs
+> no token; a changed `BASE_URL` locks it again and prints a new link.
 
 > ⚠️ **Don't rename the auto-generated App name on GitHub.**
 > gharp creates the App as `gharp-<hash>`; renaming it changes the slug,
@@ -71,8 +78,8 @@ the GitHub App Manifest flow and persists the credentials locally.
 > ⚠️ **`BASE_URL` is sticky.** It's baked into the GitHub App's webhook
 > and OAuth-callback URLs at `/setup` time. Changing it later won't
 > reconfigure the App — gharp will log a `BASE_URL drift` warning at
-> startup. To migrate, re-run `/setup` (creating a fresh App) or revert
-> `BASE_URL` to the original value.
+> startup, together with a new setup link. To migrate, open that link
+> (creating a fresh App) or revert `BASE_URL` to the original value.
 
 ### 3. Install the App
 

@@ -22,8 +22,9 @@ gharp starts GitHub Actions runners on the Docker host for the repositories
 its GitHub App is installed on. Whoever controls the stored App controls
 what runs on that host, so:
 
-- Complete `/setup` right after the first start. Until an App is stored,
-  `/setup` is open to anyone who can reach the server.
+- Setting an instance up, or replacing its App after a `BASE_URL` change,
+  takes the setup link gharp prints to its log. Treat that log as
+  sensitive until setup is complete.
 - Set `ADMIN_TOKEN`. Without it the job, stats and metrics endpoints are
   open, and so are the mutating endpoints once `ALLOW_ADMIN_EDIT=true`.
 - Only `/github/webhook` has to be reachable by GitHub. Everything else can

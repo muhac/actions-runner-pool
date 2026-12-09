@@ -119,28 +119,37 @@ The default `docker-compose.yml` mounts:
 
 ## 4. Create the GitHub App
 
-Open `${BASE_URL}/setup` and click **Create GitHub App**. gharp drives
+While no App is configured for the current `BASE_URL`, gharp prints a
+setup link to its log on every start:
+
+```bash
+docker logs gharp 2>&1 | grep setup_link
+```
+
+Open that link (`${BASE_URL}/setup?token=...`) and click **Create GitHub
+App**. gharp drives
 the GitHub App Manifest flow: GitHub generates the App, redirects back
 to `${BASE_URL}/github/app/callback?code=...`, and gharp persists the
 private key, webhook secret, and client secret in `app_config`. Then
 click the install link gharp renders, choose the repos (or "All
 repositories"), and submit.
 
-Do this right after the first start. `/setup` has no authentication:
-until an App is stored, anyone who can reach `BASE_URL` can complete the
-flow with an App of their own. Once setup is complete, `/setup` only
-shows the install link and `/github/app/callback` answers `409`, so the
-stored App cannot be replaced through them. The same open window returns
-if you change `BASE_URL` and leave the instance in the `BASE_URL drift`
-state, even when the old App keeps working (for example after switching
-`http://` to `https://`): treat a drift warning as something to resolve
-at once.
+The token in the link is what authorises setup. `/setup` without it
+answers `403` with a locked page, so creating the App takes access to
+gharp's log, not just to its URL. The token is generated on every start
+and kept in memory only: after a restart, use the link from the new log.
+
+Once setup is complete, `/setup` shows the install link to anyone and
+`/github/app/callback` answers `409`, so the stored App cannot be
+replaced through them. Changing `BASE_URL` puts the instance back into
+the locked state: gharp logs a `BASE_URL drift` warning and a new setup
+link, and until someone opens that link the stored App stays in place.
 
 If the callback fails after GitHub has created the App, reload the
 callback page to retry; this works across a gharp restart. If more than
-ten minutes have passed since you opened `/setup`, start again from
-`/setup` and delete the App the interrupted attempt left under GitHub's
-Developer settings.
+ten minutes have passed since you opened the setup link, open the
+current link from the log again and delete the App the interrupted
+attempt left under GitHub's Developer settings.
 
 Only `/github/webhook` has to be reachable by GitHub's servers. `/setup`
 and `/github/app/callback` are visited by your own browser, so you can
