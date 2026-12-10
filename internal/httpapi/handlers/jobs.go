@@ -111,7 +111,7 @@ func (h *JobsHandler) GetByID(w http.ResponseWriter, r *http.Request) {
 // POST /jobs/{job_id}/retry
 func (h *JobsHandler) Retry(w http.ResponseWriter, r *http.Request) {
 	if status := adminWriteDenied(h.Cfg, r.Header.Get("Authorization")); status != 0 {
-		writeAdminAuthError(w, status)
+		writeAdminAuthError(w, h.Cfg, status)
 		return
 	}
 
@@ -158,7 +158,7 @@ func (h *JobsHandler) Retry(w http.ResponseWriter, r *http.Request) {
 // POST /jobs/{job_id}/cancel
 func (h *JobsHandler) Cancel(w http.ResponseWriter, r *http.Request) {
 	if status := adminWriteDenied(h.Cfg, r.Header.Get("Authorization")); status != 0 {
-		writeAdminAuthError(w, status)
+		writeAdminAuthError(w, h.Cfg, status)
 		return
 	}
 
@@ -248,11 +248,15 @@ func authorizedBearer(cfg *config.Config, authHeader string) bool {
 // "endpoint exists and writes enabled" — both look like 401. That's
 // the correct property: identity is checked before any
 // authorization detail is leaked.
+//
+// Writes also stay off while ADMIN_TOKEN is empty, whatever the flag
+// says: authorizedBearer lets everyone through in that case, so the
+// flag alone would open the write endpoints to any caller.
 func adminWriteDenied(cfg *config.Config, authHeader string) int {
 	if !authorizedBearer(cfg, authHeader) {
 		return http.StatusUnauthorized
 	}
-	if cfg == nil || !cfg.AllowAdminEdit {
+	if !cfg.AdminWritesEnabled() {
 		return http.StatusForbidden
 	}
 	return 0
@@ -261,13 +265,17 @@ func adminWriteDenied(cfg *config.Config, authHeader string) int {
 // writeAdminAuthError writes the canonical body and headers for the
 // status code returned by adminWriteDenied. Centralised so the
 // WWW-Authenticate hint stays in sync with the status code.
-func writeAdminAuthError(w http.ResponseWriter, status int) {
+func writeAdminAuthError(w http.ResponseWriter, cfg *config.Config, status int) {
 	switch status {
 	case http.StatusUnauthorized:
 		w.Header().Set("WWW-Authenticate", "Bearer")
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 	case http.StatusForbidden:
-		http.Error(w, "admin writes are disabled; set ALLOW_ADMIN_EDIT=true to enable", http.StatusForbidden)
+		msg := "admin writes are disabled; set ALLOW_ADMIN_EDIT=true to enable"
+		if cfg.AdminEditNeedsToken() {
+			msg = "admin writes are disabled; ALLOW_ADMIN_EDIT=true takes effect only once ADMIN_TOKEN is set"
+		}
+		http.Error(w, msg, http.StatusForbidden)
 	default:
 		http.Error(w, "forbidden", status)
 	}

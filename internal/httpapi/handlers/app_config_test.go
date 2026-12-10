@@ -224,24 +224,12 @@ func TestAppConfig_Patch_UnauthorizedBeforeFlag(t *testing.T) {
 	}
 }
 
-// AdminToken empty → handler open (mirrors authorizedBearer's openness).
-func TestAppConfig_Patch_OpenWhenAdminTokenEmpty(t *testing.T) {
-	pemStr := generatePEM(t)
-	st := seededStore(t, pemStr)
-	h := newRotateHandler(&config.Config{AllowAdminEdit: true}, st)
-
-	rr := doPatch(t, h, `{"webhook_secret":"abcdefghij1234567890"}`, nil)
-	if rr.Code != http.StatusOK {
-		t.Fatalf("status=%d want 200, body=%s", rr.Code, rr.Body.String())
-	}
-}
-
 // 409 when app_config doesn't exist yet — operator must run /setup first.
 func TestAppConfig_Patch_ConflictWhenNoExistingConfig(t *testing.T) {
 	st := &appCfgStore{} // nil current
-	h := newRotateHandler(&config.Config{AllowAdminEdit: true}, st)
+	h := newRotateHandler(writableCfg(), st)
 
-	rr := doPatch(t, h, `{"webhook_secret":"abcdefghij1234567890"}`, nil)
+	rr := doPatch(t, h, `{"webhook_secret":"abcdefghij1234567890"}`, adminAuth)
 	if rr.Code != http.StatusConflict {
 		t.Fatalf("status=%d want 409", rr.Code)
 	}
@@ -251,10 +239,11 @@ func TestAppConfig_Patch_ConflictWhenNoExistingConfig(t *testing.T) {
 func TestAppConfig_Patch_UnsupportedMediaType(t *testing.T) {
 	pemStr := generatePEM(t)
 	st := seededStore(t, pemStr)
-	h := newRotateHandler(&config.Config{AllowAdminEdit: true}, st)
+	h := newRotateHandler(writableCfg(), st)
 
 	req := httptest.NewRequest(http.MethodPatch, "/admin/app-config", strings.NewReader(`{"x":1}`))
 	req.Header.Set("Content-Type", "text/plain")
+	authorize(req)
 	rr := httptest.NewRecorder()
 	h.Patch(rr, req)
 
@@ -283,8 +272,8 @@ func TestAppConfig_Patch_ValidationFailures(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			st := seededStore(t, pemStr)
-			h := newRotateHandler(&config.Config{AllowAdminEdit: true}, st)
-			rr := doPatch(t, h, tc.body, nil)
+			h := newRotateHandler(writableCfg(), st)
+			rr := doPatch(t, h, tc.body, adminAuth)
 			if rr.Code != http.StatusBadRequest {
 				t.Fatalf("status=%d want 400, body=%s", rr.Code, rr.Body.String())
 			}
@@ -300,10 +289,10 @@ func TestAppConfig_Patch_RotatesSingleField(t *testing.T) {
 	pemStr := generatePEM(t)
 	newPEM := generatePEM(t)
 	st := seededStore(t, pemStr)
-	h := newRotateHandler(&config.Config{AllowAdminEdit: true}, st)
+	h := newRotateHandler(writableCfg(), st)
 
 	newSecret := "rotated-AAAAAAAAAAAAAAAA"
-	rr := doPatch(t, h, `{"webhook_secret":"`+newSecret+`"}`, nil)
+	rr := doPatch(t, h, `{"webhook_secret":"`+newSecret+`"}`, adminAuth)
 	if rr.Code != http.StatusOK {
 		t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
 	}
@@ -341,7 +330,7 @@ func TestAppConfig_Patch_RotatesSingleField(t *testing.T) {
 	// Now rotate just the PEM; ensure fingerprint changes and webhook_secret fingerprint stays stable.
 	prevFP := resp.WebhookSecretFingerprint
 	pemBody, _ := json.Marshal(map[string]string{"pem": newPEM})
-	rr = doPatch(t, h, string(pemBody), nil)
+	rr = doPatch(t, h, string(pemBody), adminAuth)
 	if rr.Code != http.StatusOK {
 		t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
 	}
@@ -359,14 +348,14 @@ func TestAppConfig_Patch_RotatesMultipleFields(t *testing.T) {
 	pemStr := generatePEM(t)
 	newPEM := generatePEM(t)
 	st := seededStore(t, pemStr)
-	h := newRotateHandler(&config.Config{AllowAdminEdit: true}, st)
+	h := newRotateHandler(writableCfg(), st)
 
 	body, _ := json.Marshal(map[string]string{
 		"webhook_secret": "rotated-AAAAAAAAAAAAAAAA",
 		"pem":            newPEM,
 		"client_secret":  "new-client-secret",
 	})
-	rr := doPatch(t, h, string(body), nil)
+	rr := doPatch(t, h, string(body), adminAuth)
 	if rr.Code != http.StatusOK {
 		t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
 	}
@@ -391,7 +380,7 @@ func TestAppConfig_Patch_RotatesMultipleFields(t *testing.T) {
 func TestAppConfig_Patch_NoOpForSamePEMWithDifferentLineEndings(t *testing.T) {
 	pemStr := generatePEM(t) // LF endings from pem.EncodeToMemory
 	st := seededStore(t, pemStr)
-	h := newRotateHandler(&config.Config{AllowAdminEdit: true}, st)
+	h := newRotateHandler(writableCfg(), st)
 
 	// Reconstitute the same key with CRLF line endings.
 	pemCRLF := strings.ReplaceAll(pemStr, "\n", "\r\n")
@@ -400,7 +389,7 @@ func TestAppConfig_Patch_NoOpForSamePEMWithDifferentLineEndings(t *testing.T) {
 	}
 
 	body, _ := json.Marshal(map[string]string{"pem": pemCRLF})
-	rr := doPatch(t, h, string(body), nil)
+	rr := doPatch(t, h, string(body), adminAuth)
 	if rr.Code != http.StatusOK {
 		t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
 	}
@@ -420,9 +409,9 @@ func TestAppConfig_Patch_NoOpForSamePEMWithDifferentLineEndings(t *testing.T) {
 func TestAppConfig_Patch_NoOpWhenValueUnchanged(t *testing.T) {
 	pemStr := generatePEM(t)
 	st := seededStore(t, pemStr)
-	h := newRotateHandler(&config.Config{AllowAdminEdit: true}, st)
+	h := newRotateHandler(writableCfg(), st)
 
-	rr := doPatch(t, h, `{"webhook_secret":"secret-AAAAAAAAAAAAAAAA"}`, nil)
+	rr := doPatch(t, h, `{"webhook_secret":"secret-AAAAAAAAAAAAAAAA"}`, adminAuth)
 	if rr.Code != http.StatusOK {
 		t.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
 	}
@@ -442,9 +431,9 @@ func TestAppConfig_Patch_StoreErrorReturns500(t *testing.T) {
 	pemStr := generatePEM(t)
 	st := seededStore(t, pemStr)
 	st.updateErr = errors.New("disk on fire")
-	h := newRotateHandler(&config.Config{AllowAdminEdit: true}, st)
+	h := newRotateHandler(writableCfg(), st)
 
-	rr := doPatch(t, h, `{"webhook_secret":"rotated-AAAAAAAAAAAAAAAA"}`, nil)
+	rr := doPatch(t, h, `{"webhook_secret":"rotated-AAAAAAAAAAAAAAAA"}`, adminAuth)
 	if rr.Code != http.StatusInternalServerError {
 		t.Fatalf("status=%d want 500", rr.Code)
 	}
@@ -458,13 +447,13 @@ func TestAppConfig_Patch_StoreErrorReturns500(t *testing.T) {
 func TestAppConfig_Patch_OversizeBodyReturns413(t *testing.T) {
 	pemStr := generatePEM(t)
 	st := seededStore(t, pemStr)
-	h := newRotateHandler(&config.Config{AllowAdminEdit: true}, st)
+	h := newRotateHandler(writableCfg(), st)
 
 	// 65 KiB of garbage — well over the 64 KiB cap.
 	big := strings.Repeat("x", 65*1024)
 	body := `{"webhook_secret":"` + big + `"}`
 
-	rr := doPatch(t, h, body, nil)
+	rr := doPatch(t, h, body, adminAuth)
 	if rr.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("oversize body: status=%d want 413, body=%s", rr.Code, rr.Body.String())
 	}

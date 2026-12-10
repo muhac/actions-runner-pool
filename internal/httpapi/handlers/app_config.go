@@ -67,7 +67,7 @@ type patchResponse struct {
 // values, 415=wrong Content-Type, 200=ok.
 func (h *AppConfigHandler) Patch(w http.ResponseWriter, r *http.Request) {
 	if status := adminWriteDenied(h.Cfg, r.Header.Get("Authorization")); status != 0 {
-		writeAdminAuthError(w, status)
+		writeAdminAuthError(w, h.Cfg, status)
 		return
 	}
 

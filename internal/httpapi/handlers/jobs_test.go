@@ -241,9 +241,9 @@ func TestJobs_Retry(t *testing.T) {
 	j := &store.Job{ID: 9, Status: "completed", Conclusion: "failure"}
 	enq := &enqueueSpy{}
 	st := &jobsStore{jobsByID: map[int64]*store.Job{9: j}}
-	h := &JobsHandler{Cfg: &config.Config{AllowAdminEdit: true}, Store: st, Scheduler: enq}
+	h := &JobsHandler{Cfg: writableCfg(), Store: st, Scheduler: enq}
 
-	req := httptest.NewRequest(http.MethodPost, "/jobs/9/retry", nil)
+	req := authorize(httptest.NewRequest(http.MethodPost, "/jobs/9/retry", nil))
 	req.SetPathValue("job_id", "9")
 	rr := httptest.NewRecorder()
 	h.Retry(rr, req)
@@ -265,9 +265,9 @@ func TestJobs_Retry(t *testing.T) {
 func TestJobs_Cancel(t *testing.T) {
 	j := &store.Job{ID: 7, Status: "pending"}
 	st := &jobsStore{jobsByID: map[int64]*store.Job{7: j}}
-	h := &JobsHandler{Cfg: &config.Config{AllowAdminEdit: true}, Store: st}
+	h := &JobsHandler{Cfg: writableCfg(), Store: st}
 
-	req := httptest.NewRequest(http.MethodPost, "/jobs/7/cancel", nil)
+	req := authorize(httptest.NewRequest(http.MethodPost, "/jobs/7/cancel", nil))
 	req.SetPathValue("job_id", "7")
 	rr := httptest.NewRecorder()
 	h.Cancel(rr, req)
@@ -363,10 +363,10 @@ func TestJobs_Retry_BadTokenReturns401WhenFlagOn(t *testing.T) {
 }
 
 func TestJobs_ActionConflictAndValidation(t *testing.T) {
-	h := &JobsHandler{Cfg: &config.Config{AllowAdminEdit: true}, Store: &jobsStore{jobsByID: map[int64]*store.Job{1: &store.Job{ID: 1, Status: "in_progress"}}}}
+	h := &JobsHandler{Cfg: writableCfg(), Store: &jobsStore{jobsByID: map[int64]*store.Job{1: &store.Job{ID: 1, Status: "in_progress"}}}}
 
 	t.Run("retry conflict", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodPost, "/jobs/1/retry", nil)
+		req := authorize(httptest.NewRequest(http.MethodPost, "/jobs/1/retry", nil))
 		req.SetPathValue("job_id", "1")
 		rr := httptest.NewRecorder()
 		h.Retry(rr, req)
@@ -376,7 +376,7 @@ func TestJobs_ActionConflictAndValidation(t *testing.T) {
 	})
 
 	t.Run("cancel conflict", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodPost, "/jobs/1/cancel", nil)
+		req := authorize(httptest.NewRequest(http.MethodPost, "/jobs/1/cancel", nil))
 		req.SetPathValue("job_id", "1")
 		rr := httptest.NewRecorder()
 		h.Cancel(rr, req)
@@ -386,7 +386,7 @@ func TestJobs_ActionConflictAndValidation(t *testing.T) {
 	})
 
 	t.Run("invalid path value", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodGet, "/jobs/not-int", nil)
+		req := authorize(httptest.NewRequest(http.MethodGet, "/jobs/not-int", nil))
 		req.SetPathValue("job_id", "nope")
 		rr := httptest.NewRecorder()
 		h.GetByID(rr, req)
