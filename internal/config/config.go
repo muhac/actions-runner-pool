@@ -82,6 +82,8 @@ type Config struct {
 	// opt in via env to enable writes. Keeping this orthogonal to
 	// ADMIN_TOKEN lets an operator grant read-only API access
 	// without also handing over the ability to mutate state.
+	// Handlers consult AdminWritesEnabled, not this field: the flag
+	// does nothing without a token.
 	AllowAdminEdit bool
 	RepoAllowlist  []string
 	// RepoAllowlistSet is the precomputed lower-cased + trimmed set of
@@ -262,6 +264,20 @@ func Load() (*Config, error) {
 	}
 
 	return c, nil
+}
+
+// AdminWritesEnabled reports whether the mutating admin endpoints
+// accept requests. ALLOW_ADMIN_EDIT is not enough on its own: with no
+// ADMIN_TOKEN there is nothing to tell the operator from any other
+// caller, and those endpoints can replace the App's credentials.
+func (c *Config) AdminWritesEnabled() bool {
+	return c != nil && c.AllowAdminEdit && c.AdminToken != ""
+}
+
+// AdminEditNeedsToken reports the one misconfiguration that leaves
+// writes off against the operator's intent, so callers can say so.
+func (c *Config) AdminEditNeedsToken() bool {
+	return c != nil && c.AllowAdminEdit && c.AdminToken == ""
 }
 
 func loadRunnerCommand() ([]string, error) {

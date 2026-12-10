@@ -80,7 +80,7 @@ func TestDashboard_ReadonlyBannerWhenFlagOff(t *testing.T) {
 }
 
 func TestDashboard_NoBannerWhenFlagOn(t *testing.T) {
-	h := &DashboardHandler{Cfg: &config.Config{AllowAdminEdit: true}}
+	h := &DashboardHandler{Cfg: writableCfg()}
 
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	rr := httptest.NewRecorder()

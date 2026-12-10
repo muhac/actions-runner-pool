@@ -28,8 +28,10 @@ func main() {
 	// gharp gates them server-side rendering disabled buttons when
 	// ALLOW_ADMIN_EDIT is unset (the default). The API calls those
 	// buttons fire are still mocked via page.route() in the test
-	// suite, so this doesn't widen the test's auth surface.
-	dashboard := &handlers.DashboardHandler{Cfg: &config.Config{AllowAdminEdit: true}}
+	// suite, so this doesn't widen the test's auth surface. The token
+	// is never checked here; it is set because the flag does nothing
+	// without one.
+	dashboard := &handlers.DashboardHandler{Cfg: &config.Config{AllowAdminEdit: true, AdminToken: "devserver"}}
 	mux.HandleFunc("GET /{$}", dashboard.Get)
 	mux.Handle("GET /css/", handlers.CSSHandler())
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {

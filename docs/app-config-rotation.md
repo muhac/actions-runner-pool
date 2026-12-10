@@ -32,10 +32,10 @@ untouched.
   the default `false`, the endpoint returns `403 Forbidden`. This is a
   deliberate kill-switch: an accidentally-leaked `ADMIN_TOKEN` should
   not, on its own, be enough to rotate credentials.
-- **`ADMIN_TOKEN`** should be set in gharp's environment for any
-  non-localhost deployment. The flag (`ALLOW_ADMIN_EDIT`) alone does
-  *not* authenticate callers — when `ADMIN_TOKEN` is empty and the
-  flag is on, the endpoint is open to anyone who can reach gharp.
+- **`ADMIN_TOKEN`** must be set in gharp's environment. The flag
+  (`ALLOW_ADMIN_EDIT`) alone does *not* authenticate callers, so
+  while `ADMIN_TOKEN` is empty the endpoint returns `403 Forbidden`
+  whatever the flag says.
   See [configuration.md](./configuration.md#auth-ordering).
 - gharp must already be set up (`app_config` row present). The endpoint
   returns `409 Conflict` if you haven't run `/setup` yet.
@@ -168,7 +168,7 @@ curl -X PATCH "$BASE_URL/admin/app-config" \
 | 200 | Rotation succeeded (or was a no-op). `rotated` lists what actually changed. |
 | 400 | Validation failed (bad PEM, too-short secret, unknown JSON field, empty body, etc.). |
 | 401 | `ADMIN_TOKEN` is set and the bearer is missing or wrong. Checked **first**, regardless of `ALLOW_ADMIN_EDIT` — see the "Prerequisites" section above. |
-| 403 | Bearer is valid (or `ADMIN_TOKEN` is unset) **and** `ALLOW_ADMIN_EDIT` is false. Set the flag in gharp's env, then retry. |
+| 403 | Bearer is valid **and** `ALLOW_ADMIN_EDIT` is false, or `ADMIN_TOKEN` is unset. The body says which; set the missing one in gharp's env, then retry. |
 | 409 | No `app_config` row exists. Run `/setup` to bootstrap before rotating. |
 | 413 | Body exceeded 64 KiB. |
 | 415 | `Content-Type` is not `application/json`. |
@@ -179,5 +179,5 @@ curl -X PATCH "$BASE_URL/admin/app-config" \
 The dashboard at `/` includes a **Rotate credentials** section with one
 form per rotatable field. The form posts to the same PATCH endpoint and
 shows the returned fingerprint on success. Submit buttons render
-disabled (server-side) when `ALLOW_ADMIN_EDIT` is off, with a banner
-explaining how to unlock writes.
+disabled (server-side) when `ALLOW_ADMIN_EDIT` is off or `ADMIN_TOKEN`
+is unset, with a banner explaining how to unlock writes.

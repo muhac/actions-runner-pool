@@ -258,7 +258,7 @@
       </ul>
       <ul>
         <li><span id="lastUpdated" class="last-updated">Not refreshed yet</span></li>
-        <li><button id="adminButton" type="button" class="secondary outline"{{if not .AllowAdminEdit}} data-readonly="true" title="Admin writes are read-only — set ALLOW_ADMIN_EDIT=true to enable"{{end}}>Admin</button></li>
+        <li><button id="adminButton" type="button" class="secondary outline"{{if not .AllowAdminEdit}} data-readonly="true" title="{{if .AdminTokenMissing}}Admin writes are read-only — set ADMIN_TOKEN to enable{{else}}Admin writes are read-only — set ALLOW_ADMIN_EDIT=true to enable{{end}}"{{end}}>Admin</button></li>
         <li><button id="tokenButton" type="button" class="secondary outline">Token</button></li>
         <li><button id="refreshButton" type="button">Refresh</button></li>
       </ul>
@@ -277,7 +277,11 @@
     <article id="adminPanel" class="admin-panel" hidden>
       {{if not .AllowAdminEdit}}
       <div class="readonly-banner" role="status">
+        {{if .AdminTokenMissing -}}
+        Admin writes are disabled. <code>ALLOW_ADMIN_EDIT=true</code> takes effect only once <code>ADMIN_TOKEN</code> is set: add it to the gharp env to enable retry, cancel, and credential rotation.
+        {{- else -}}
         Admin writes are disabled. Set <code>ALLOW_ADMIN_EDIT=true</code> in the gharp env to enable retry, cancel, and credential rotation.
+        {{- end}}
       </div>
       {{end}}
 

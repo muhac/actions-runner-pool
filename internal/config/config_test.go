@@ -548,6 +548,31 @@ func TestLoad_AllowPublicRepos(t *testing.T) {
 	}
 }
 
+func TestAdminWrites_NeedFlagAndToken(t *testing.T) {
+	cases := []struct {
+		name       string
+		cfg        *Config
+		enabled    bool
+		needsToken bool
+	}{
+		{"nil", nil, false, false},
+		{"neither", &Config{}, false, false},
+		{"token only", &Config{AdminToken: "t"}, false, false},
+		{"flag only", &Config{AllowAdminEdit: true}, false, true},
+		{"both", &Config{AllowAdminEdit: true, AdminToken: "t"}, true, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.cfg.AdminWritesEnabled(); got != tc.enabled {
+				t.Errorf("AdminWritesEnabled = %v, want %v", got, tc.enabled)
+			}
+			if got := tc.cfg.AdminEditNeedsToken(); got != tc.needsToken {
+				t.Errorf("AdminEditNeedsToken = %v, want %v", got, tc.needsToken)
+			}
+		})
+	}
+}
+
 func TestLoad_AllowAdminEdit(t *testing.T) {
 	cases := []struct {
 		name string
