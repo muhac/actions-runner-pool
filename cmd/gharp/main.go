@@ -38,6 +38,7 @@ func run() error {
 
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: cfg.LogLevel}))
 	slog.SetDefault(log)
+	logAdminAccess(log, cfg)
 
 	st, err := store.OpenSQLite(cfg.StoreDSN)
 	if err != nil {
