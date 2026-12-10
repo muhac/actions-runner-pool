@@ -439,7 +439,7 @@ config — that requires user action.
 
 `webhook_secret`, `pem`, and `client_secret` can all be rotated without re-creating the App or restarting gharp. The endpoint is documented in [docs/app-config-rotation.md](./app-config-rotation.md). Hot-swap works because every consumer reads the field fresh from the store on each request — `webhook_secret` on every signature check, `pem` on every JWT mint.
 
-The endpoint is double-gated: `ADMIN_TOKEN` bearer auth (existing) plus the new `ALLOW_ADMIN_EDIT` kill-switch. With the flag off (default), the endpoint returns 403 even with a valid bearer. The same flag also gates `POST /jobs/{id}/retry` and `POST /jobs/{id}/cancel`. This is a deliberate "read-only by default" stance: a leaked admin token can't, on its own, damage state.
+The endpoint is double-gated: `ADMIN_TOKEN` bearer auth (existing) plus the new `ALLOW_ADMIN_EDIT` kill-switch. With the flag off (default), the endpoint returns 403 even with a valid bearer. The same flag also gates `POST /jobs/{id}/retry` and `POST /jobs/{id}/cancel`. This is a deliberate "read-only by default" stance: a leaked admin token can't, on its own, damage state. Both gates are required. `ADMIN_TOKEN` is optional for reads, and an empty one lets every caller through the bearer check, so the flag without a token would open the write endpoints to anyone; `Config.AdminWritesEnabled` therefore treats that combination as writes off (403, read-only dashboard, an error in the startup log) rather than refusing to start, which would take job scheduling down over an admin-feature misconfiguration.
 
 ### 7. Trust boundary
 

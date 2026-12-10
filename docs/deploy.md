@@ -261,12 +261,10 @@ or use `sqlite3 .backup` from a sidecar container that has the
 without restarting gharp. See
 [`app-config-rotation.md`](app-config-rotation.md) for the full
 endpoint contract, validation rules, ordering guidance, and curl
-recipes. The endpoint requires `ALLOW_ADMIN_EDIT=true` in the gharp
-env — without it the endpoint returns `403 Forbidden`. If you also
-set `ADMIN_TOKEN` (strongly recommended for any non-localhost
-deployment) every request must include `Authorization: Bearer <token>`;
-**leaving `ADMIN_TOKEN` empty leaves the endpoint open** to anyone
-who can reach gharp once writes are enabled.
+recipes. The endpoint requires both `ALLOW_ADMIN_EDIT=true` and
+`ADMIN_TOKEN` in the gharp env — without either it returns
+`403 Forbidden` — and every request must include
+`Authorization: Bearer <token>`.
 
 `BASE_URL` and the App-level identity (`app_id`, `slug`) cannot be
 rotated — they are baked into the GitHub App at `/setup` time and
@@ -371,18 +369,26 @@ as curl clients.
 `job_name`, `run_id`, `run_attempt`, `workflow_name`.
 
 **Authentication:** if `ADMIN_TOKEN` is unset or empty the read
-endpoints (`/jobs`, `/stats`, `/metrics`) are open. If set, every
-request must include `Authorization: Bearer <token>`.
+endpoints (`/jobs`, `/jobs/{job_id}`, `/stats`, `/metrics`) are open
+to anyone who can reach gharp, and gharp says so in its log at
+startup. That is a supported way to run it, but know what it shows:
+job detail carries the webhook payload, so repository and workflow
+names, branches, commits and senders of private repositories are
+readable. Set `ADMIN_TOKEN`, after which every request must include
+`Authorization: Bearer <token>`, or restrict those paths at your
+reverse proxy.
 
 **Mutating endpoints** (`POST /jobs/{id}/retry`, `POST /jobs/{id}/cancel`,
 `PATCH /admin/app-config`) additionally require `ALLOW_ADMIN_EDIT=true`
 in gharp's env. The default is `false`, which makes the dashboard
 render those controls disabled and the API return `403 Forbidden`.
 
-The flag is a *kill-switch*, not an authenticator: when `ADMIN_TOKEN`
-is unset and `ALLOW_ADMIN_EDIT=true`, the write endpoints are open to
-anyone who can reach gharp. Set `ADMIN_TOKEN` to a strong random
-value for any non-localhost deployment that enables writes.
+The flag is a *kill-switch*, not an authenticator, so it does nothing
+on its own: with `ALLOW_ADMIN_EDIT=true` and no `ADMIN_TOKEN`, the
+write endpoints still return `403 Forbidden`, the dashboard stays
+read-only with a banner naming the missing token, and gharp logs an
+error at startup. Set `ADMIN_TOKEN` to a strong random value to enable
+writes.
 
 Auth ordering is bearer-first: when `ADMIN_TOKEN` is set, a missing
 or wrong bearer always returns `401 Unauthorized`, even with the

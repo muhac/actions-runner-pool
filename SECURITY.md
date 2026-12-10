@@ -27,8 +27,12 @@ what runs on that host, so:
   sensitive until setup is complete. If you set `SETUP_TOKEN` instead,
   the token stays out of the log but is a standing secret: it works
   again whenever `BASE_URL` changes.
-- Set `ADMIN_TOKEN`. Without it the job, stats and metrics endpoints are
-  open, and so are the mutating endpoints once `ALLOW_ADMIN_EDIT=true`.
+- Without `ADMIN_TOKEN` the job, stats and metrics endpoints are readable
+  by anyone who can reach gharp, including the stored webhook payload of
+  each job (repository and workflow names, branches, senders). Set it,
+  or restrict those paths at your reverse proxy, unless that is fine for
+  your repositories. The mutating endpoints stay off without it, whatever
+  `ALLOW_ADMIN_EDIT` says.
 - Only `/github/webhook` has to be reachable by GitHub. Everything else can
   be restricted to your own network at the reverse proxy.
 - Install the App only on trusted private repositories.
