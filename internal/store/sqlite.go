@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/url"
 	"strconv"
 	"strings"
@@ -43,6 +44,12 @@ func OpenSQLiteWithContext(ctx context.Context, dsn string) (*SQLite, error) {
 	// WAL improves read/write concurrency; if the user already set it via
 	// STORE_DSN this is a no-op.
 	dsn = ensureDSNPragma(dsn, "journal_mode", "WAL")
+	// Not fatal: a database gharp can use but not chmod (owned by
+	// another user) is still better used than refused.
+	if err := restrictDBFiles(dsn); err != nil {
+		slog.Warn("could not restrict the database files to their owner; they hold the GitHub App's private key",
+			"want_mode", dbFileMode.String(), "err", err)
+	}
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite (%s): %w", dsn, err)
