@@ -1,44 +1,6 @@
-// Package reconciler runs a periodic loop that joins the runners table
-// against actual docker state. It exists to break the cap deadlock that
-// happens when the runners table reports active rows but the
-// corresponding containers are gone (process crashed mid-launch, host
-// rebooted, someone manually `docker rm`ed): without intervention,
-// ActiveRunnerCount stays at the cap forever and dispatch stalls.
-//
-// Scope (intentionally narrow for the first cut):
-//
-//  1. Ghost runner: row in ('starting','idle','busy') but `docker
-//     inspect` reports the container is gone. Mark the row 'finished'.
-//     The dispatched job tied to that runner is left for the scheduler's
-//     existing store.DispatchedReplayAge replay to rescue.
-//
-//  2. Orphan container: a container whose name matches our prefix
-//     exists (any state), but no active runner row claims it. Force-remove it.
-//     A grace window protects very new containers from being swept
-//     during transient docker-vs-DB visibility skew across separate
-//     SQLite connections (InsertRunner commits on the writer
-//     connection BEFORE `docker run` is invoked, but a different
-//     reader connection in the pool may not see that row yet for a
-//     few hundred ms). Also covers the rare case where a `gharp-`
-//     named container appears via a non-standard launch path.
-//
-//  3. GitHub-side ghost runner: a runner is registered with GitHub
-//     under our `containerNamePrefix` namespace but no active row in
-//     our table claims it. Force-deregister via DELETE /actions/
-//     runners/{id}. Runs on a slower 5-minute cadence to bound
-//     install-token quota usage. Skipped entirely when the
-//     Reconciler was constructed with a nil GitHubClient.
-//
-//  4. Stale in_progress job: an `in_progress` row whose `updated_at`
-//     is older than maxLifetime — i.e. the `workflow_job: completed`
-//     webhook never arrived. Replay only covers pending + stale
-//     dispatched, so without this sweep these rows would never
-//     transition. Same cadence and install-token cache as (3); skipped
-//     when gh is nil or maxLifetime is zero.
-//
-// Out of scope for this pass: idle-timeout reaping, dispatch-time
-// live cap checks. See docs/architecture.md §"Ghost runners and
-// reconciliation".
+// Package reconciler checks stored runners against Docker and GitHub.
+// It releases capacity held by missing containers and recovers job
+// completions missed by the webhook handler.
 package reconciler
 
 import (
@@ -54,80 +16,41 @@ import (
 	"github.com/muhac/actions-runner-pool/internal/store"
 )
 
-// DefaultContainerNamePrefix is the production default for the
-// orphan-sweep namespace. The actual prefix in use is the per-
-// Reconciler `containerNamePrefix` (set from cfg.RunnerNamePrefix at
-// construction time) — anything not starting with that prefix is
-// left alone, so a deployment can run alongside other gharp pools
-// or unrelated containers on the same docker daemon without the
-// reconciler reaching into them.
+// DefaultContainerNamePrefix is the fallback when no instance prefix is supplied.
 const DefaultContainerNamePrefix = "gharp-"
 
-// Docker is the subset of docker CLI behavior the reconciler depends
-// on. Kept as an interface so tests can fake it without spawning real
-// containers.
+// Docker supplies container state and removal operations.
 type Docker interface {
-	// Inspect returns whether a container with the given name currently
-	// exists (any state). The reconciler only cares about
-	// existence/non-existence; status detail is a later concern.
+	// Inspect counts stopped containers as present.
 	Inspect(ctx context.Context, containerName string) (exists bool, err error)
-	// ListByPrefix returns containers whose name begins with the given
-	// prefix, regardless of state, with their docker-reported creation
-	// timestamps. The orphan sweep uses CreatedAt for per-container
-	// grace gating so a steady stream of new dispatches can't
-	// indefinitely defer cleanup of an actually-old orphan.
+	// ListByPrefix includes containers in any state.
 	ListByPrefix(ctx context.Context, prefix string) ([]ContainerInfo, error)
-	// ForceRemove issues `docker rm -f` on the given container name. A
-	// "no such container" outcome is treated as success.
+	// ForceRemove succeeds if the container is already gone.
 	ForceRemove(ctx context.Context, containerName string) error
 }
 
-// ContainerInfo is what ListByPrefix returns per container. CreatedAt
-// is the docker-reported creation time; if parsing failed it's the
-// zero time and the orphan sweep treats the container as old enough
-// to remove (better to over-clean an undatable orphan than to leak).
+// ContainerInfo uses a zero CreatedAt when Docker's timestamp cannot be parsed.
 type ContainerInfo struct {
 	Name      string
 	CreatedAt time.Time
 }
 
-// Store is the subset of store.Store the reconciler needs. Defined here
-// so tests can supply a thin fake without implementing every method.
+// Store provides runner, installation and job state for reconciliation.
 type Store interface {
 	ListActiveRunners(ctx context.Context) ([]*store.Runner, error)
 	UpdateRunnerStatus(ctx context.Context, containerName, status string) error
-	// Below: needed only by the GitHub-side ghost sweep. Optional in
-	// the sense that a Reconciler with a nil GitHubClient will never
-	// call these — passing a Store that returns errors here is fine
-	// when GitHub-side cleanup is disabled.
 	GetAppConfig(ctx context.Context) (*store.AppConfig, error)
-	// ListAllInstallationRepos drives the GitHub-side sweep. Iterating
-	// every installed repo (rather than only repos with active rows)
-	// catches ghosts left behind after a deployment goes idle — the
-	// docker side of those ghosts is already cleaned up locally, so
-	// without this iteration GitHub would hold the registration
-	// until its own ~30-day timeout.
 	ListAllInstallationRepos(ctx context.Context) ([]store.RepoInstallation, error)
-	// ListJobs + MarkJobCompleted: needed by the stale-in_progress
-	// sweep, which catches rows whose `workflow_job: completed`
-	// webhook never arrived (delivery failure, signature mismatch,
-	// process downtime mid-event). The sweep filters in memory by
-	// updated_at and writes the GitHub-side authoritative conclusion.
 	ListJobs(ctx context.Context, f store.JobListFilter) ([]*store.Job, error)
 	MarkJobCompleted(ctx context.Context, jobID int64, conclusion string) (bool, error)
 }
 
-// GitHubClient is the subset of *github.Client the GitHub-side ghost
-// sweep depends on. nil disables that sweep entirely (the docker-side
-// sweeps still run on the normal cadence).
+// GitHubClient provides repository runner and workflow job operations.
 type GitHubClient interface {
 	AppJWT(pem []byte, appID int64) (string, error)
 	InstallationToken(ctx context.Context, jwt string, installationID int64) (string, error)
 	ListRepoRunners(ctx context.Context, installationToken, repoFullName string) ([]github.RepoRunner, error)
 	DeleteRepoRunner(ctx context.Context, installationToken, repoFullName string, runnerID int64) error
-	// WorkflowJob is the source-of-truth read used by the
-	// stale-in_progress sweep when a webhook completion event is
-	// presumed lost.
 	WorkflowJob(ctx context.Context, installationToken, repoFullName string, jobID int64) (*github.WorkflowJobStatus, error)
 }
 
@@ -142,36 +65,18 @@ type Reconciler struct {
 	grace               time.Duration
 	maxLifetime         time.Duration
 	containerNamePrefix string
-	// userPrefix is the operator-set RUNNER_NAME_PREFIX without the
-	// per-instance segment — i.e. the broader namespace the deployment
-	// owns. cleanupRunnerWorkdir uses it as a defense-in-depth check
-	// instead of containerNamePrefix so that legacy in-flight rows
-	// from a pre-instance-id binary (whose container names lack the
-	// instance segment) still get their workdirs cleaned during the
-	// upgrade transition. The orphan workdir sweep that walks the
-	// filesystem still scopes to containerNamePrefix — only the
-	// targeted cleanup path widens.
+	// userPrefix omits the instance ID for targeted cleanup of legacy workdirs.
 	userPrefix         string
 	workdirRoot        string
 	workdirSweepPeriod time.Duration
 	workdirGrace       time.Duration
-	// maintenanceCmd and maintenancePeriod drive the optional periodic
-	// user-supplied maintenance command (e.g. docker system prune).
-	// Both must be non-zero to enable the goroutine.
-	maintenanceCmd    []string
-	maintenancePeriod time.Duration
-	nowFn             func() time.Time
+	maintenanceCmd     []string
+	maintenancePeriod  time.Duration
+	nowFn              func() time.Time
 }
 
-// New creates a new Reconciler with the specified configuration.
-// maxLifetime caps how long a runner can stay active before force-removal.
-// containerNamePrefix scopes the orphan sweep (empty falls back to DefaultContainerNamePrefix).
-// userPrefix is the operator's RUNNER_NAME_PREFIX without the per-instance segment;
-// it's used for the targeted workdir cleanup safety check so legacy in-flight rows
-// from a pre-instance-id binary still get cleaned up. Empty falls back to containerNamePrefix.
-// gh is optional — pass nil to skip GitHub-side ghost-runner sweep.
-// workdirRoot enables filesystem cleanup (empty disables it).
-// maintenanceCmd with maintenancePeriod enables periodic user-supplied maintenance.
+// New scopes orphan sweeps to containerNamePrefix. A nil GitHub client
+// disables remote checks and an empty workdirRoot disables filesystem cleanup.
 func New(st Store, dk Docker, gh GitHubClient, log *slog.Logger, maxLifetime time.Duration, containerNamePrefix, userPrefix, workdirRoot string, maintenanceCmd []string, maintenancePeriod time.Duration) *Reconciler {
 	if containerNamePrefix == "" {
 		containerNamePrefix = DefaultContainerNamePrefix
@@ -186,17 +91,9 @@ func New(st Store, dk Docker, gh GitHubClient, log *slog.Logger, maxLifetime tim
 		gh:     gh,
 		log:    log,
 		period: 60 * time.Second,
-		// GitHub /runners is rate-limited (5000 req/h per install
-		// token) and most ghost rows already get cleared by the
-		// docker-side sweep on the normal cadence; running this
-		// every 5 ticks (5min) is plenty.
+		// Limit API calls independently of the faster Docker checks.
 		githubSweepPeriod: 5 * time.Minute,
-		// Orphan grace: protect very new containers from sweep during
-		// short-lived docker-vs-DB visibility skew. InsertRunner
-		// commits on the writer connection BEFORE the launcher's
-		// `docker run` is invoked, but a different reader connection
-		// in the database/sql pool may briefly not see that row. 30s
-		// is well over typical skew.
+		// A container may start between the database snapshot and docker ps.
 		grace:               30 * time.Second,
 		maxLifetime:         maxLifetime,
 		containerNamePrefix: containerNamePrefix,
@@ -210,10 +107,8 @@ func New(st Store, dk Docker, gh GitHubClient, log *slog.Logger, maxLifetime tim
 	}
 }
 
-// Run blocks until ctx is cancelled, then returns ctx.Err().
-// Runs docker-side sweep on the main loop (owns cap-deadlock cleanup).
-// GitHub-side sweep runs in its own goroutine to avoid blocking docker cleanup.
-// Non-context errors are logged and not propagated.
+// Run keeps Docker cleanup independent of slower GitHub, workdir and
+// maintenance operations. It returns ctx.Err() on shutdown.
 func (r *Reconciler) Run(ctx context.Context) error {
 	r.Reconcile(ctx)
 	if r.gh != nil {
@@ -267,11 +162,7 @@ func (r *Reconciler) runGitHubSweeper(ctx context.Context) {
 	}
 }
 
-// Reconcile runs one full sweep: ghost runners, then orphan containers.
-// Exposed for tests and for callers that want to force a sweep (e.g.
-// after a crash recovery). Logs a debug heartbeat at the end so an
-// operator tailing logs can confirm the loop is alive even when no
-// action was taken (the steady state).
+// Reconcile checks active rows before removing unclaimed containers.
 func (r *Reconciler) Reconcile(ctx context.Context) {
 	known, ghostFinished, lifetimeReaped := r.sweepGhostRunners(ctx)
 	orphans := r.sweepOrphanContainers(ctx, known)
@@ -283,17 +174,7 @@ func (r *Reconciler) Reconcile(ctx context.Context) {
 	)
 }
 
-// sweepGhostRunners walks ListActiveRunners and either:
-//   - marks the row 'finished' if `docker inspect` cannot find the
-//     container (the original ghost case — frees the cap slot
-//     immediately), or
-//   - force-removes the container AND marks the row finished if the
-//     row's StartedAt is older than maxLifetime (the timeout case —
-//     defends against EPHEMERAL runners that registered but never
-//     claimed a job).
-//
-// Returns the set of container names left alive, so the orphan sweep
-// doesn't have to re-inspect them.
+// sweepGhostRunners returns the names the orphan sweep must preserve.
 func (r *Reconciler) sweepGhostRunners(ctx context.Context) (alive map[string]struct{}, ghostFinished, lifetimeReaped int) {
 	alive = map[string]struct{}{}
 	rows, err := r.store.ListActiveRunners(ctx)
@@ -305,16 +186,12 @@ func (r *Reconciler) sweepGhostRunners(ctx context.Context) (alive map[string]st
 	for _, row := range rows {
 		exists, err := r.docker.Inspect(ctx, row.ContainerName)
 		if err != nil {
-			// Conservative: a flaky docker daemon shouldn't cause us to
-			// mark live runners finished. Skip and retry next tick.
+			// An inspection error is insufficient evidence to release capacity.
 			r.log.Warn("reconciler: docker inspect failed; leaving row alone", "container", row.ContainerName, "err", err)
 			alive[row.ContainerName] = struct{}{}
 			continue
 		}
 		if !exists {
-			// Ghost: container vanished. Free the cap slot. The
-			// dispatched job (if any) is left for scheduler.replay to
-			// rescue after store.DispatchedReplayAge.
 			if err := r.store.UpdateRunnerStatus(ctx, row.ContainerName, "finished"); err != nil {
 				r.log.Error("reconciler: UpdateRunnerStatus(finished) failed", "container", row.ContainerName, "err", err)
 				continue
@@ -324,20 +201,13 @@ func (r *Reconciler) sweepGhostRunners(ctx context.Context) (alive map[string]st
 			ghostFinished++
 			continue
 		}
-		// Container is alive. Lifetime check: a runner that's been
-		// 'starting'/'idle'/'busy' past maxLifetime is force-reaped.
-		// In normal operation an EPHEMERAL container exits well within
-		// the lifetime window, so this path only fires for stuck or
-		// never-claimed runners.
+		// The lifetime limit also applies to busy runners.
 		age := now.Sub(row.StartedAt)
 		if r.maxLifetime > 0 && age > r.maxLifetime {
 			r.log.Info("reconciler: runner exceeded max lifetime; force-removing",
 				"container", row.ContainerName, "runner_name", row.RunnerName, "repo", row.Repo, "age", age, "max_lifetime", r.maxLifetime)
 			if err := r.docker.ForceRemove(ctx, row.ContainerName); err != nil {
-				// Don't mark finished if we couldn't kill the container —
-				// that would let the cap slot free up while the
-				// container is still really running and could re-claim
-				// jobs we don't know about.
+				// Keep the slot occupied while the container may still be running.
 				r.log.Error("reconciler: ForceRemove (lifetime) failed; leaving row alone", "container", row.ContainerName, "err", err)
 				alive[row.ContainerName] = struct{}{}
 				continue
@@ -354,15 +224,8 @@ func (r *Reconciler) sweepGhostRunners(ctx context.Context) (alive map[string]st
 	return alive, ghostFinished, lifetimeReaped
 }
 
-// sweepOrphanContainers force-removes containers matching our name
-// prefix that are not represented by an active runner row, AND whose
-// own CreatedAt is past the grace window.
-//
-// The grace check is per-container, not per-host: an earlier version
-// deferred the entire sweep whenever any active runner row was younger
-// than the grace, which broke under continuous load — a host with a
-// steady stream of new dispatches would never clean up actual orphans
-// because there was always a young row in the table.
+// Apply grace per container so continuous dispatch cannot postpone
+// cleanup of older orphans indefinitely.
 func (r *Reconciler) sweepOrphanContainers(ctx context.Context, known map[string]struct{}) (removed int) {
 	cs, err := r.docker.ListByPrefix(ctx, r.containerNamePrefix)
 	if err != nil {
@@ -380,11 +243,7 @@ func (r *Reconciler) sweepOrphanContainers(ctx context.Context, known map[string
 		if _, ok := known[c.Name]; ok {
 			continue
 		}
-		// Per-container grace: protect very new containers from sweep
-		// during short-lived docker-vs-DB visibility skew across
-		// SQLite connections. Zero CreatedAt (parse failure) is
-		// treated as old — better to remove an undatable orphan than
-		// to leak it forever.
+		// Unknown creation times bypass the grace period.
 		if !c.CreatedAt.IsZero() && now.Sub(c.CreatedAt) < r.grace {
 			r.log.Debug("reconciler: deferring orphan removal during grace window", "container", c.Name, "age", now.Sub(c.CreatedAt))
 			continue
@@ -404,11 +263,7 @@ func (r *Reconciler) cleanupRunnerWorkdir(containerName string) {
 	if r.workdirRoot == "" {
 		return
 	}
-	// userPrefix (not containerNamePrefix) so legacy in-flight rows from
-	// a pre-instance-id binary — whose names lack the instance segment —
-	// still get cleaned up during the upgrade transition. Callers only
-	// ever pass names from our own DB rows or our own compound-prefix
-	// filtered docker list, so this remains defense-in-depth.
+	// Legacy rows predate instance IDs. Only targeted cleanup uses the broader prefix.
 	if !strings.HasPrefix(containerName, r.userPrefix) {
 		return
 	}
@@ -470,26 +325,8 @@ func (r *Reconciler) sweepOrphanWorkdirs(ctx context.Context) (removed int) {
 	return removed
 }
 
-// sweepGitHubGhostRunners walks every repo the App is installed on
-// and, for each one, calls GitHub's /actions/runners API. Any runner
-// whose name starts with `containerNamePrefix` and isn't claimed by
-// an active row in our DB is force-deregistered. This catches
-// runners that:
-//   - exited their EPHEMERAL job cleanly but `--rm` removed the
-//     container before our completed webhook updated the DB (the
-//     usual cause of GitHub-side ghost rows accumulating);
-//   - we never persisted because of a process crash mid-launch;
-//   - belong to long-since-removed deployments sharing this App.
-//
-// Iteration source is `ListAllInstallationRepos` (mirroring the
-// docker prefix sweep's "list everything matching, ignore DB"
-// approach) — limiting to repos with active rows would miss ghosts
-// left behind after a deployment goes idle.
-//
-// Cost is bounded: one install-token mint + one GET /runners + one
-// DELETE per ghost per unique repo, every githubSweepPeriod (default
-// 5min). Errors at any stage are logged but don't stop the sweep —
-// other repos still get processed.
+// Check every mapped repository, including idle ones where no local
+// runner row remains to point to a stale GitHub registration.
 func (r *Reconciler) sweepGitHubGhostRunners(ctx context.Context) {
 	if r.gh == nil {
 		return
@@ -509,10 +346,6 @@ func (r *Reconciler) sweepGitHubGhostRunners(ctx context.Context) {
 		r.log.Error("reconciler/github: ListActiveRunners failed", "err", err)
 		return
 	}
-	// Build (repo -> set of runner names we own from active rows).
-	// Repos absent from `known` mean "no active runners" — for those
-	// repos, every prefixed runner GitHub reports is a candidate for
-	// deletion.
 	known := map[string]map[string]struct{}{}
 	for _, row := range rows {
 		set, ok := known[row.Repo]
@@ -538,9 +371,6 @@ func (r *Reconciler) sweepGitHubGhostRunners(ctx context.Context) {
 		return
 	}
 
-	// Per-installation token cache. Repos sharing an installation
-	// share the same token — minting per repo would burn quota for
-	// no benefit.
 	tokens := map[int64]string{}
 	totalDeleted := 0
 	for _, ri := range repos {
@@ -559,25 +389,15 @@ func (r *Reconciler) sweepGitHubGhostRunners(ctx context.Context) {
 			continue
 		}
 		ours := known[ri.Repo] // nil set is fine — no active rows for this repo
-		// First pass: collect ghost candidates from GitHub's view that
-		// our top-of-sweep snapshot doesn't claim. Postpone the
-		// freshness recheck until we know there's actually something
-		// to delete, so we pay the DB read at most once per repo.
 		var candidates []github.RepoRunner
 		for _, gr := range runners {
-			// Only touch runners whose name matches our prefix —
-			// otherwise we'd reach into other deployments sharing
-			// the same App installation.
 			if !strings.HasPrefix(gr.Name, r.containerNamePrefix) {
 				continue
 			}
 			if _, mine := ours[gr.Name]; mine {
 				continue
 			}
-			// Belt-and-suspenders: don't delete a runner GitHub
-			// still says is busy. If it's busy with one of OUR
-			// jobs, our DB has it; if it's busy with someone
-			// else's job, deletion would interrupt them.
+			// Avoid interrupting a job even if the local snapshot missed it.
 			if gr.Busy {
 				r.log.Debug("reconciler/github: skipping busy ghost runner", "repo", ri.Repo, "runner", gr.Name)
 				continue
@@ -587,10 +407,8 @@ func (r *Reconciler) sweepGitHubGhostRunners(ctx context.Context) {
 		if len(candidates) == 0 {
 			continue
 		}
-		// One fresh ListActiveRunners read per repo with candidates,
-		// shared across all of that repo's deletions, closes the
-		// "scheduler inserted a row during the GitHub round-trip"
-		// race without re-reading the whole table per candidate.
+		// A runner may have started during the API call. Recheck once per
+		// repository with candidates before deleting any registrations.
 		freshNames, err := r.activeRunnerNames(ctx, ri.Repo)
 		if err != nil {
 			r.log.Error("reconciler/github: ListActiveRunners recheck failed; skipping repo", "repo", ri.Repo, "err", err)
@@ -613,10 +431,6 @@ func (r *Reconciler) sweepGitHubGhostRunners(ctx context.Context) {
 		"repos", len(repos), "deleted", totalDeleted)
 }
 
-// activeRunnerNames returns the set of runner names currently in the
-// active table for a single repo. Used by the GitHub-side ghost sweep
-// as a per-repo recheck right before issuing deletes — see the
-// freshNames usage there for the race it guards.
 func (r *Reconciler) activeRunnerNames(ctx context.Context, repo string) (map[string]struct{}, error) {
 	rows, err := r.store.ListActiveRunners(ctx)
 	if err != nil {
@@ -631,43 +445,13 @@ func (r *Reconciler) activeRunnerNames(ctx context.Context, repo string) (map[st
 	return out, nil
 }
 
-// staleInProgressListLimit caps the per-tick read size. In normal
-// operation in_progress count is bounded by MaxConcurrentRunners
-// (typically single digits), so 500 is wildly above any realistic
-// candidate set even after a long webhook outage.
-//
-// Known caveat: ListJobs orders by updated_at DESC, so this is a
-// fetch-then-filter pattern — if in_progress count ever exceeded
-// the limit, the OLDEST (genuinely stale) rows would sit beyond the
-// window and never be picked up. The realistic ceiling is
-// MaxConcurrentRunners (single digits in practice); 500+ concurrent
-// in_progress jobs implies a scaling problem upstream of this
-// sweep. The fix when that arrives is a dedicated Store method
-// mirroring PendingJobs with SQL-side `WHERE status='in_progress'
-// AND updated_at < ?` and `ORDER BY updated_at` ASC.
+// ListJobs returns newest updates first. Older stale jobs can fall
+// outside this window when more than 500 jobs remain in progress.
 const staleInProgressListLimit = 500
 
-// sweepStaleInProgressJobs catches in_progress rows whose
-// `workflow_job: completed` webhook never arrived (delivery failure,
-// signature mismatch, process downtime mid-event). Without this,
-// such rows stay in_progress forever — the existing replay only
-// covers pending + stale dispatched, and webhook completion is the
-// only writer that transitions in_progress → completed.
-//
-// Threshold reuses RunnerMaxLifetime: a runner can't outlive
-// maxLifetime (the docker-side reconciler force-reaps past it), so
-// any in_progress row whose updated_at is older than that has
-// definitely lost its webhook.
-//
-// Cadence shares runGitHubSweeper (default 5min): same
-// installation-token cache, same AppJWT mint, same per-installation
-// quota budget as the GitHub-side ghost-runner sweep.
-//
-// Race: ListJobs → MarkJobCompleted is unguarded; a webhook landing
-// in that window would have its conclusion overwritten. The window
-// is one HTTP round-trip and the replacement value comes from the
-// same GitHub API as the webhook payload, so the overwrite is
-// benign. Skipped entirely when gh is nil or maxLifetime is zero.
+// Replay excludes in_progress jobs. Check old rows against GitHub in
+// case a completion event was lost. MarkJobCompleted preserves the first
+// conclusion if a webhook arrives during the lookup.
 func (r *Reconciler) sweepStaleInProgressJobs(ctx context.Context) {
 	if r.gh == nil || r.maxLifetime <= 0 {
 		return
@@ -720,11 +504,7 @@ func (r *Reconciler) sweepStaleInProgressJobs(ctx context.Context) {
 	}
 
 	tokens := map[int64]string{}
-	// failedInstalls remembers installations whose token mint failed
-	// in this tick so subsequent stale jobs sharing the installation
-	// don't each re-attempt the mint and burn quota. A flaky token
-	// endpoint with N stale jobs in one installation would otherwise
-	// cost N mint attempts per sweep.
+	// Avoid repeating a failed token request for every job in the installation.
 	failedInstalls := map[int64]struct{}{}
 	fixed := 0
 	for _, j := range stale {
@@ -758,8 +538,6 @@ func (r *Reconciler) sweepStaleInProgressJobs(ctx context.Context) {
 		}
 		switch {
 		case live.NotFound:
-			// Job no longer exists on GitHub. Mirror dispatch's NotFound
-			// policy: treat as cancelled.
 			if _, err := r.store.MarkJobCompleted(ctx, j.ID, "cancelled"); err != nil {
 				r.log.Error("reconciler/github: MarkJobCompleted(cancelled) failed",
 					"job_id", j.ID, "err", err)
@@ -769,15 +547,8 @@ func (r *Reconciler) sweepStaleInProgressJobs(ctx context.Context) {
 				"job_id", j.ID, "repo", j.Repo, "age", now.Sub(j.UpdatedAt))
 			fixed++
 		case live.AuthFailed:
-			// AuthFailed here means the install token we just minted
-			// successfully was rejected on the per-call check — most
-			// commonly the App was just uninstalled. The webhook for
-			// completion can no longer arrive either, so leaving the
-			// row in_progress would burn a WorkflowJob call every
-			// sweep cycle forever. Treat as terminal/cancelled, same
-			// policy as NotFound. Safe to act on: the client surfaces
-			// rate-limited 403s as plain errors, never AuthFailed, so
-			// a quota blip can't cancel a job that's really running.
+			// Access may have been revoked. The client reports recognized rate
+			// limits separately so those jobs stay eligible for the next sweep.
 			if _, err := r.store.MarkJobCompleted(ctx, j.ID, "cancelled"); err != nil {
 				r.log.Error("reconciler/github: MarkJobCompleted(cancelled) after AuthFailed failed",
 					"job_id", j.ID, "err", err)
@@ -789,9 +560,6 @@ func (r *Reconciler) sweepStaleInProgressJobs(ctx context.Context) {
 		case live.Status == "completed":
 			concl := live.Conclusion
 			if concl == "" {
-				// GH reports completed but no conclusion — extremely
-				// rare, but guard against it so we always write a
-				// non-empty terminal value.
 				concl = "neutral"
 			}
 			if _, err := r.store.MarkJobCompleted(ctx, j.ID, concl); err != nil {
@@ -803,17 +571,11 @@ func (r *Reconciler) sweepStaleInProgressJobs(ctx context.Context) {
 				"job_id", j.ID, "repo", j.Repo, "conclusion", concl, "age", now.Sub(j.UpdatedAt))
 			fixed++
 		default:
-			// GH still says queued/in_progress: webhook isn't lost,
-			// the job is genuinely still running. Leave it alone.
 			r.log.Debug("reconciler/github: stale in_progress still running on GitHub; leaving",
 				"job_id", j.ID, "repo", j.Repo, "gh_status", live.Status, "age", now.Sub(j.UpdatedAt))
 		}
 	}
 	if fixed > 0 {
-		// Surface actual reconciliation activity at Info so operators
-		// can see it without enabling debug. The empty-tick case
-		// stays at Debug — that's the steady state we don't want to
-		// spam the log with.
 		r.log.Info("reconciler/github: stale in_progress sweep complete",
 			"candidates", len(stale), "fixed", fixed)
 	} else {
@@ -835,10 +597,6 @@ func (r *Reconciler) runMaintenanceSweeper(ctx context.Context) {
 	}
 }
 
-// runMaintenanceCommand executes maintenanceCmd as a subprocess. stdout
-// and stderr are captured and logged at Info on success, Warn on
-// non-zero exit. Errors are never fatal — a failing prune command
-// should not crash the service.
 func (r *Reconciler) runMaintenanceCommand(ctx context.Context) {
 	if len(r.maintenanceCmd) == 0 {
 		return

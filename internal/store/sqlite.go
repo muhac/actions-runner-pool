@@ -31,21 +31,13 @@ func OpenSQLite(dsn string) (*SQLite, error) {
 	return OpenSQLiteWithContext(context.Background(), dsn)
 }
 
-// OpenSQLiteWithContext opens a SQLite database with a context timeout for initialization.
+// OpenSQLiteWithContext initializes the schema using the supplied context.
 func OpenSQLiteWithContext(ctx context.Context, dsn string) (*SQLite, error) {
-	// foreign_keys is per-connection in sqlite; setting it via the DSN ensures
-	// every connection in database/sql's pool gets it (a one-shot
-	// `PRAGMA foreign_keys = ON` would only stick on a single connection).
+	// Set pragmas in the DSN so every pooled connection gets them.
 	dsn = ensureDSNPragma(dsn, "foreign_keys", "1")
-	// busy_timeout makes sqlite wait (rather than immediately returning
-	// SQLITE_BUSY) when another writer holds the lock. 5s is generous —
-	// concurrent webhook bookkeeping was hitting this in practice.
+	// Concurrent webhook writes can briefly contend for the SQLite lock.
 	dsn = ensureDSNPragma(dsn, "busy_timeout", "5000")
-	// WAL improves read/write concurrency; if the user already set it via
-	// STORE_DSN this is a no-op.
 	dsn = ensureDSNPragma(dsn, "journal_mode", "WAL")
-	// Not fatal: a database gharp can use but not chmod (owned by
-	// another user) is still better used than refused.
 	if err := restrictDBFiles(dsn); err != nil {
 		slog.Warn("could not restrict the database files to their owner; they hold the GitHub App's private key",
 			"want_mode", dbFileMode.String(), "err", err)
@@ -65,7 +57,6 @@ func OpenSQLiteWithContext(ctx context.Context, dsn string) (*SQLite, error) {
 // the named pragma is not already present.
 func ensureDSNPragma(dsn, name, value string) string {
 	q := name + "("
-	// Check if already set in any _pragma= clause.
 	if strings.Contains(dsn, "_pragma="+q) || strings.Contains(dsn, "_pragma="+url.QueryEscape(q)) {
 		return dsn
 	}
@@ -83,20 +74,7 @@ func (s *SQLite) Close() error {
 	return s.db.Close()
 }
 
-// ---------------- instance ----------------
-
-// GetOrCreateInstanceID returns the stable per-deployment identifier
-// persisted in the `instance` table, creating it on first call.
-//
-// The ID scopes container-name namespaces so two gharp deployments
-// sharing a docker daemon don't mistake each other's containers for
-// orphans. Each deployment has its own SQLite file, so each gets its
-// own ID — no operator action required.
-//
-// Format: 6 lowercase hex chars (24 bits of entropy). At the realistic
-// scale of "a few gharp instances on one host" the birthday-collision
-// risk is negligible; an operator who hits a collision can override via
-// GHARP_INSTANCE_ID.
+// GetOrCreateInstanceID persists a six-digit hex ID to scope cleanup across restarts.
 func (s *SQLite) GetOrCreateInstanceID(ctx context.Context) (string, error) {
 	var uid string
 	err := s.db.QueryRowContext(ctx, `SELECT uid FROM instance WHERE id = 1`).Scan(&uid)
@@ -111,32 +89,23 @@ func (s *SQLite) GetOrCreateInstanceID(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("generate instance id: %w", err)
 	}
 	uid = hex.EncodeToString(b[:])
-	// INSERT OR IGNORE handles the (extremely unlikely) race where two
-	// goroutines call this concurrently on a fresh DB.
 	if _, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO instance (id, uid) VALUES (1, ?)`, uid); err != nil {
 		return "", fmt.Errorf("insert instance: %w", err)
 	}
-	// Re-read in case the IGNORE branch hit — the winning value is canonical.
+	// Read back the winning value if another caller initialized the row first.
 	if err := s.db.QueryRowContext(ctx, `SELECT uid FROM instance WHERE id = 1`).Scan(&uid); err != nil {
 		return "", fmt.Errorf("reread instance: %w", err)
 	}
 	return uid, nil
 }
 
-// GetOrCreateSetupStateKey returns the secret that signs the state values
-// /setup hands out, generating and persisting 32 random bytes on first use.
-//
-// It is stored rather than generated per process so that a restart between
-// /setup and the callback does not invalidate a setup in progress: GitHub
-// has created the App by then, and its credentials can only be fetched
-// through that callback.
+// GetOrCreateSetupStateKey persists the signing key so a restart between
+// setup and callback does not invalidate the state.
 func (s *SQLite) GetOrCreateSetupStateKey(ctx context.Context) ([]byte, error) {
 	key := make([]byte, 32)
 	if _, err := rand.Read(key); err != nil {
 		return nil, fmt.Errorf("generate setup state key: %w", err)
 	}
-	// INSERT OR IGNORE then read back, so concurrent first calls agree on
-	// whichever key was stored first.
 	if _, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO setup_state_key (id, key) VALUES (1, ?)`, key); err != nil {
 		return nil, fmt.Errorf("insert setup state key: %w", err)
 	}
@@ -147,26 +116,15 @@ func (s *SQLite) GetOrCreateSetupStateKey(ctx context.Context) ([]byte, error) {
 	return stored, nil
 }
 
-// ErrNoAppConfig is returned by the per-field UpdateAppConfig* setters
-// when the single-row `app_config` table has not been initialised by
-// the manifest flow yet. The handlers map this to HTTP 409.
+// ErrNoAppConfig indicates that rotation found no stored App.
 var ErrNoAppConfig = errors.New("app_config row does not exist; run /setup first")
 
 // ErrAppConfigExists is returned by SaveAppConfig when an App is already
 // stored for the same base URL. The handlers map this to HTTP 409.
 var ErrAppConfigExists = errors.New("app_config already exists for this base_url")
 
-// ---------------- app_config ----------------
-
-// SaveAppConfig stores the App created by the manifest flow. It writes
-// only when no App is stored yet or the stored one belongs to a different
-// base URL (the documented BASE_URL migration); otherwise it returns
-// ErrAppConfigExists and leaves the row untouched.
-//
-// The condition lives in the statement, not in the caller, because the
-// setup callback is reachable without authentication: a check-then-write
-// in the handler alone could be raced, and any future caller would have
-// to remember to repeat it.
+// SaveAppConfig guards replacement in SQL so simultaneous callbacks
+// cannot overwrite an App configured for the same base URL.
 func (s *SQLite) SaveAppConfig(ctx context.Context, cfg *AppConfig) error {
 	const q = `
 INSERT INTO app_config (id, app_id, slug, webhook_secret, pem, client_id, client_secret, base_url)
@@ -192,32 +150,19 @@ WHERE app_config.base_url <> excluded.base_url`
 	return nil
 }
 
-// UpdateAppConfigWebhookSecret writes only the webhook_secret column.
-// Wraps the SQL UPDATE in sqlite's per-statement write lock so two
-// concurrent rotations of *different* columns can't lose updates the
-// way a SaveAppConfig-style whole-row write would.
 func (s *SQLite) UpdateAppConfigWebhookSecret(ctx context.Context, secret string) error {
 	return s.updateAppConfigField(ctx, "webhook_secret", secret)
 }
 
-// UpdateAppConfigPEM writes only the pem column. See
-// UpdateAppConfigWebhookSecret for the concurrency rationale.
 func (s *SQLite) UpdateAppConfigPEM(ctx context.Context, pem []byte) error {
 	return s.updateAppConfigField(ctx, "pem", pem)
 }
 
-// UpdateAppConfigClientSecret writes only the client_secret column.
-// See UpdateAppConfigWebhookSecret for the concurrency rationale.
 func (s *SQLite) UpdateAppConfigClientSecret(ctx context.Context, secret string) error {
 	return s.updateAppConfigField(ctx, "client_secret", secret)
 }
 
-// updateAppConfigField builds the parameterised UPDATE. `col` is a
-// trusted string-constant from the three setters above (never user
-// input), so format-string interpolation is safe; the value goes
-// through a placeholder. Returns ErrNoAppConfig when the single
-// id=1 row does not exist so callers can surface a 409 to operators
-// who haven't run /setup yet.
+// Only callers supply the fixed column names. Credential values are bound parameters.
 func (s *SQLite) updateAppConfigField(ctx context.Context, col string, value any) error {
 	q := "UPDATE app_config SET " + col + " = ? WHERE id = 1"
 	res, err := s.db.ExecContext(ctx, q, value)
@@ -249,8 +194,6 @@ func (s *SQLite) GetAppConfig(ctx context.Context) (*AppConfig, error) {
 	}
 	return &c, nil
 }
-
-// ---------------- installations ----------------
 
 func (s *SQLite) UpsertInstallation(ctx context.Context, inst *Installation) error {
 	const q = `
@@ -296,11 +239,6 @@ func (s *SQLite) RemoveRepoInstallation(ctx context.Context, repoFullName string
 	return err
 }
 
-// ListAllInstallationRepos returns every (repo, installation) the App
-// is installed on. Used by the GitHub-side ghost sweep so it can
-// query repos that currently have no active runner row — without
-// this, ghosts left behind after a deployment goes idle would never
-// be cleared until GitHub auto-expires them.
 func (s *SQLite) ListAllInstallationRepos(ctx context.Context) ([]RepoInstallation, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT repo, installation_id FROM installation_repos ORDER BY repo`)
 	if err != nil {
@@ -336,8 +274,6 @@ WHERE r.repo = ?`
 	return &i, nil
 }
 
-// ---------------- jobs ----------------
-
 func (s *SQLite) InsertJobIfNew(ctx context.Context, j *Job) (bool, error) {
 	const q = `
 INSERT INTO jobs (id, repo, job_name, run_id, run_attempt, workflow_name, action, labels, dedupe_key, payload_json, status, conclusion, runner_id, runner_name)
@@ -372,23 +308,12 @@ func (s *SQLite) GetJob(ctx context.Context, jobID int64) (*Job, error) {
 	return &j, nil
 }
 
-// DispatchedReplayAge bounds how stale a 'dispatched' job can be before
-// PendingJobs replays it. The dispatch path's normal completion is the
-// real `workflow_job: in_progress` webhook flipping the row to
-// 'in_progress' — typically within seconds. If that never arrives
-// (GitHub assigned the runner to a different job, our process crashed
-// after MarkJobDispatched but before launch acked, etc.), replay rescues
-// the job after this window.
-//
-// Exported because the scheduler's dispatch path applies the same
-// threshold: a 'dispatched' row younger than this is a duplicate
-// channel copy, not a rescue candidate.
+// DispatchedReplayAge gives a new runner time to register before replay
+// can launch another runner for the same job.
 const DispatchedReplayAge = 5 * time.Minute
 
 func (s *SQLite) MarkJobDispatched(ctx context.Context, jobID int64) error {
-	// Also refreshes updated_at when the row is already 'dispatched',
-	// so a periodic replay that re-dispatches a stale row resets its
-	// replay window — otherwise the next tick would re-fire immediately.
+	// Refresh the window on redispatch to avoid replaying again next tick.
 	const q = `UPDATE jobs SET status='dispatched',
 		updated_at=CURRENT_TIMESTAMP
 		WHERE id=? AND status IN ('pending','dispatched')`
@@ -411,11 +336,6 @@ func (s *SQLite) MarkJobInProgress(ctx context.Context, jobID int64, runnerID in
 	return n > 0, nil
 }
 
-// MarkJobCompleted is idempotent against an already-completed row:
-// the WHERE status<>'completed' guard prevents a late writer
-// (duplicate webhook delivery, or the stale-in_progress reconcile
-// sweep racing the real webhook) from clobbering the conclusion that
-// won the race. Returns whether a transition actually happened.
 func (s *SQLite) MarkJobCompleted(ctx context.Context, jobID int64, conclusion string) (bool, error) {
 	const q = `UPDATE jobs SET status='completed', conclusion=?,
 		updated_at=CURRENT_TIMESTAMP
@@ -431,11 +351,6 @@ func (s *SQLite) MarkJobCompleted(ctx context.Context, jobID int64, conclusion s
 	return n > 0, nil
 }
 
-// CancelJobIfPending status-guards the cancel: only rows still in
-// 'pending'/'dispatched' transition. A concurrent
-// `workflow_job: completed` webhook that already wrote the real
-// conclusion is not overwritten. Returns whether a row actually
-// transitioned so callers can log the no-op case.
 func (s *SQLite) CancelJobIfPending(ctx context.Context, jobID int64) (bool, error) {
 	const q = `UPDATE jobs SET status='completed', conclusion='cancelled',
 		updated_at=CURRENT_TIMESTAMP
@@ -466,11 +381,6 @@ func (s *SQLite) RetryJobIfCompleted(ctx context.Context, jobID int64) (bool, er
 	return n > 0, nil
 }
 
-// CancelPendingJobsForRepo transitions every still-dispatchable row
-// for the repo (status in 'pending'/'dispatched') to
-// completed/cancelled. The status filter is what makes this safe to
-// call concurrently with a real workflow_job: completed webhook for
-// any individual row — we never overwrite an already-terminal status.
 func (s *SQLite) CancelPendingJobsForRepo(ctx context.Context, repoFullName string) (int64, error) {
 	const q = `UPDATE jobs SET status='completed', conclusion='cancelled',
 		updated_at=CURRENT_TIMESTAMP
@@ -482,10 +392,6 @@ func (s *SQLite) CancelPendingJobsForRepo(ctx context.Context, repoFullName stri
 	return res.RowsAffected()
 }
 
-// PendingJobs returns rows still owed dispatch work: anything in
-// 'pending', plus 'dispatched' rows whose updated_at is older than
-// DispatchedReplayAge (the runner we launched never claimed a job —
-// see the DispatchedReplayAge comment).
 func (s *SQLite) PendingJobs(ctx context.Context) ([]*Job, error) {
 	const q = `SELECT id, repo, job_name, run_id, run_attempt, workflow_name, action, labels, dedupe_key, payload_json, status, conclusion,
 		runner_id, runner_name, received_at, updated_at
@@ -610,8 +516,6 @@ func countByStatus(ctx context.Context, db *sql.DB, table string) (map[string]in
 	return out, rows.Err()
 }
 
-// ---------------- runners ----------------
-
 func (s *SQLite) InsertRunner(ctx context.Context, r *Runner) error {
 	const q = `INSERT INTO runners (container_name, repo, runner_name, labels, status, started_at)
 		VALUES (?, ?, ?, ?, ?, ?)`
@@ -629,7 +533,7 @@ func (s *SQLite) UpdateRunnerStatusByName(ctx context.Context, runnerName, statu
 }
 
 func (s *SQLite) updateRunnerStatus(ctx context.Context, col, val, status string) error {
-	// col is one of two trusted constants from the methods above; safe to interpolate.
+	// Only interpolate column names chosen by the callers above.
 	q := `UPDATE runners SET status=?,
 		finished_at = CASE WHEN ?='finished' THEN CURRENT_TIMESTAMP ELSE finished_at END
 		WHERE ` + col + ` = ?`

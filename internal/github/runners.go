@@ -10,8 +10,6 @@ import (
 	"strings"
 )
 
-// splitRepoFullName parses "owner/repo" and returns each segment.
-// Rejects empty, missing slash, multiple slashes, and empty segments.
 func splitRepoFullName(repoFullName string) (owner, repo string, err error) {
 	parts := strings.Split(repoFullName, "/")
 	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
@@ -20,9 +18,7 @@ func splitRepoFullName(repoFullName string) (owner, repo string, err error) {
 	return parts[0], parts[1], nil
 }
 
-// RegistrationToken mints a single-use runner registration token for a repo.
-// POST /repos/{owner}/{repo}/actions/runners/registration-token.
-// Tokens are single-use under EPHEMERAL=1; never cache.
+// RegistrationToken requests a fresh repository token for dispatch.
 func (c *Client) RegistrationToken(ctx context.Context, installationToken, repoFullName string) (string, error) {
 	owner, repo, err := splitRepoFullName(repoFullName)
 	if err != nil {
@@ -66,17 +62,7 @@ type RepoRunner struct {
 	Labels []string
 }
 
-// ListRepoRunners pages through GET /repos/{owner}/{repo}/actions/runners
-// and returns every registered runner. Used by the reconciler's
-// GitHub-side ghost sweep to find runners GitHub still has on file
-// that we no longer have an active row for (most often: a runner
-// container exited cleanly but `--rm` removed it before we deregistered;
-// or a process crash mid-launch).
-//
-// Pagination follows GitHub's standard 100-per-page limit. Caller
-// concurrency is the loop's tick (~5 min), so the per-call cost is
-// the dominant rate-limit factor — we ask for the max page size to
-// keep round-trips low for accounts with many runners.
+// ListRepoRunners retrieves all pages of registered runners for a repository.
 func (c *Client) ListRepoRunners(ctx context.Context, installationToken, repoFullName string) ([]RepoRunner, error) {
 	owner, repo, err := splitRepoFullName(repoFullName)
 	if err != nil {
@@ -96,17 +82,11 @@ func (c *Client) ListRepoRunners(ctx context.Context, installationToken, repoFul
 		if err != nil {
 			return nil, err
 		}
-		// Decode + close per iteration so a mid-pagination ctx
-		// cancel doesn't leak the prior body.
 		body, err := decodeListRepoRunnersPage(resp)
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, body.runners...)
-		// GitHub's response includes `total_count` covering ALL
-		// runners across pages; once we've collected that many
-		// we're done. Also stop if the page came back short of the
-		// page size (defensive against API inconsistency).
 		if int64(len(out)) >= body.totalCount || len(body.runners) < 100 {
 			return out, nil
 		}
@@ -151,11 +131,7 @@ func decodeListRepoRunnersPage(resp *http.Response) (listRepoRunnersPage, error)
 	return out, nil
 }
 
-// DeleteRepoRunner removes a runner from GitHub's roster.
-// 404 is swallowed as success — the runner may have expired or been
-// deleted concurrently between our List and our Delete, and the
-// caller's intent ("make sure this runner is gone") is satisfied
-// either way.
+// DeleteRepoRunner accepts a 404 because a runner can disappear after listing.
 func (c *Client) DeleteRepoRunner(ctx context.Context, installationToken, repoFullName string, runnerID int64) error {
 	owner, repo, err := splitRepoFullName(repoFullName)
 	if err != nil {

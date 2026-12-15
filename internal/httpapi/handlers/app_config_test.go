@@ -18,23 +18,16 @@ import (
 	"github.com/muhac/actions-runner-pool/internal/store"
 )
 
-// appCfgStore is the smallest in-memory store fake the rotation
-// handler needs: GetAppConfig + SaveAppConfig. Other Store methods are
-// satisfied by embedding the interface and panicking if reached
-// (they shouldn't be).
 type appCfgStore struct {
 	store.Store
-	mu       sync.Mutex
-	current  *store.AppConfig
-	getErr   error
-	saveErr  error
-	updateErr error
-	getCalls int
-	saved    *store.AppConfig
-	saveN    int
-	// Per-field update counters. The handler now uses these instead of
-	// SaveAppConfig; saveN stays in the struct only to keep older tests
-	// that assert "no whole-row write happened" working.
+	mu             sync.Mutex
+	current        *store.AppConfig
+	getErr         error
+	saveErr        error
+	updateErr      error
+	getCalls       int
+	saved          *store.AppConfig
+	saveN          int
 	updateWebhookN int
 	updatePEMN     int
 	updateClientN  int
@@ -109,21 +102,13 @@ func (s *appCfgStore) UpdateAppConfigClientSecret(_ context.Context, v string) e
 	return nil
 }
 
-// totalWrites is the count of mutations applied via any write path
-// (whole-row SaveAppConfig or any of the three per-field setters).
-// Tests assert against this rather than saveN now that the handler
-// uses narrow setters; saveN is preserved separately so a test that
-// wants to assert "the legacy whole-row write was NOT used" can
-// still do so.
+// Count both whole-row writes and individual field updates.
 func (s *appCfgStore) totalWrites() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.saveN + s.updateWebhookN + s.updatePEMN + s.updateClientN
 }
 
-// snapshot returns a copy of the current stored row. Tests use this
-// instead of the old `saved` field because the per-field path never
-// touches `saved`.
 func (s *appCfgStore) snapshot() *store.AppConfig {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -134,10 +119,6 @@ func (s *appCfgStore) snapshot() *store.AppConfig {
 	return &cp
 }
 
-// generatePEM is a helper that mints a fresh RSA-2048 keypair as a PEM
-// string. Tests need real PEMs because the handler validates via
-// jwt.ParseRSAPrivateKeyFromPEM — using a stub string would fail
-// the parse check.
 func generatePEM(t *testing.T) string {
 	t.Helper()
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
@@ -209,9 +190,7 @@ func TestAppConfig_Patch_UnauthorizedWhenBadToken(t *testing.T) {
 	}
 }
 
-// Bearer-first ordering: bad token + flag off → 401 (not 403). Same
-// contract as the jobs retry/cancel path; the dashboard relies on
-// 401 to trigger its token-entry panel.
+// The dashboard prompts for a token only on 401.
 func TestAppConfig_Patch_UnauthorizedBeforeFlag(t *testing.T) {
 	pemStr := generatePEM(t)
 	st := seededStore(t, pemStr)
@@ -371,12 +350,7 @@ func TestAppConfig_Patch_RotatesMultipleFields(t *testing.T) {
 	}
 }
 
-// Same key with different line endings is not a rotation. Common
-// when an operator copy-pastes a PEM from a Windows terminal or a
-// browser textarea — the line endings become CRLF while the stored
-// version is LF. Byte-exact comparison would mis-trigger a rotation
-// + fingerprint change with no cryptographic difference. The fix is
-// to compare parsed DER, which is line-ending-agnostic.
+// A line-ending change leaves the underlying RSA key unchanged.
 func TestAppConfig_Patch_NoOpForSamePEMWithDifferentLineEndings(t *testing.T) {
 	pemStr := generatePEM(t) // LF endings from pem.EncodeToMemory
 	st := seededStore(t, pemStr)
@@ -403,9 +377,6 @@ func TestAppConfig_Patch_NoOpForSamePEMWithDifferentLineEndings(t *testing.T) {
 	}
 }
 
-// No-op: posting the same secret that's already stored is a 200 with
-// no SaveAppConfig call and an empty Rotated list. Useful for idempotent
-// retry scripts.
 func TestAppConfig_Patch_NoOpWhenValueUnchanged(t *testing.T) {
 	pemStr := generatePEM(t)
 	st := seededStore(t, pemStr)
@@ -439,11 +410,6 @@ func TestAppConfig_Patch_StoreErrorReturns500(t *testing.T) {
 	}
 }
 
-// http.MaxBytesReader returns a *http.MaxBytesError wrapped by the
-// JSON decoder. The handler matches that with errors.As and returns
-// 413 (matches what the rotation doc advertises). Without the
-// dedicated branch the caller would see a generic 400 and couldn't
-// distinguish "body too large" from "body malformed".
 func TestAppConfig_Patch_OversizeBodyReturns413(t *testing.T) {
 	pemStr := generatePEM(t)
 	st := seededStore(t, pemStr)

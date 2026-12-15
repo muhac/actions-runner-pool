@@ -1,5 +1,4 @@
-// Package scheduler manages the dispatch of GitHub workflow jobs to Docker-based runners.
-// It handles job enqueueing, runner state coordination, and error recovery with replay logic.
+// Package scheduler dispatches stored workflow jobs and replays unclaimed work.
 package scheduler
 
 import (
@@ -17,20 +16,14 @@ import (
 	"github.com/muhac/actions-runner-pool/internal/store"
 )
 
-// Launcher is the interface for launching runners; implemented by runner.Launcher.
 type Launcher interface {
 	Launch(ctx context.Context, spec runner.Spec) error
 }
 
-// GitHubClient provides GitHub API operations; implemented by github.Client.
 type GitHubClient interface {
 	AppJWT(pem []byte, appID int64) (string, error)
 	InstallationToken(ctx context.Context, jwt string, installationID int64) (string, error)
 	RegistrationToken(ctx context.Context, installationToken, repoFullName string) (string, error)
-	// WorkflowJob fetches the live job state from GitHub. Used as the
-	// pre-launch correctness check that catches jobs which
-	// completed/cancelled while we were minting tokens (or whose
-	// state-change webhooks were delayed/dropped).
 	WorkflowJob(ctx context.Context, installationToken, repoFullName string, jobID int64) (*github.WorkflowJobStatus, error)
 }
 
@@ -52,18 +45,11 @@ type Scheduler struct {
 	nameFn                  func(jobID int64) (string, string)
 	nowFn                   func() time.Time
 
-	// pendingTimers tracks cap-backoff re-enqueue timers created by
-	// dispatchWithContext so RunWithDrain can stop them on shutdown.
-	// Without this, an AfterFunc scheduled just before drain could
-	// fire and call Enqueue after RunWithDrain has already returned —
-	// the value would sit in jobCh forever (no reader) and any
-	// observer (e.g. tests, future drain wait) couldn't tell when
-	// the scheduler has truly settled.
+	// Track delayed retries so shutdown can stop them before the queue loses its reader.
 	timersMu      sync.Mutex
 	pendingTimers map[*time.Timer]struct{}
 }
 
-// New creates a new Scheduler.
 func New(cfg *config.Config, st store.Store, gh GitHubClient, rn Launcher, log *slog.Logger) *Scheduler {
 	return &Scheduler{
 		cfg:                  cfg,
@@ -77,10 +63,7 @@ func New(cfg *config.Config, st store.Store, gh GitHubClient, rn Launcher, log *
 		launchRetryBackoff:   1 * time.Second,
 		replayPeriod:         1 * time.Minute,
 		notFoundConfirmDelay: 2 * time.Second,
-		// Out-of-order webhook delivery (queued before
-		// installation_repositories:added) usually resolves within a
-		// few seconds. 1 minute gives plenty of room for the install
-		// event to arrive while still bounding the replay loop.
+		// Allow time for an out-of-order installation webhook.
 		noInstallationCancelAge: 1 * time.Minute,
 		nameFn:                  newNameFn(effectiveContainerPrefix(cfg)),
 		nowFn:                   time.Now,
@@ -88,8 +71,7 @@ func New(cfg *config.Config, st store.Store, gh GitHubClient, rn Launcher, log *
 	}
 }
 
-// Enqueue adds a job ID to the dispatch queue; non-blocking.
-// If queue is full, job remains pending in store for next replay.
+// Enqueue never blocks the webhook handler. Replay covers a full channel.
 func (s *Scheduler) Enqueue(jobID int64) {
 	select {
 	case s.jobCh <- jobID:
@@ -103,13 +85,9 @@ func (s *Scheduler) Run(ctx context.Context) error {
 	return s.RunWithDrain(ctx, ctx)
 }
 
-// RunWithDrain starts the scheduler with separate stop and drain contexts.
-// runCtx stops accepting new jobs; drainCtx gives in-flight dispatches time to complete.
-// Pass the same context for both to get Run() behavior.
+// RunWithDrain stops the loop on runCtx cancellation. The current dispatch
+// uses drainCtx so shutdown can give it time to finish.
 func (s *Scheduler) RunWithDrain(runCtx, drainCtx context.Context) error {
-	// Stop any cap-backoff timers still pending when we return so they
-	// don't fire (and Enqueue into a now-readerless jobCh) after the
-	// scheduler has shut down. See pendingTimers field comment.
 	defer s.stopPendingTimers()
 	s.replay(runCtx)
 	ticker := time.NewTicker(s.replayPeriod)
@@ -124,20 +102,11 @@ func (s *Scheduler) RunWithDrain(runCtx, drainCtx context.Context) error {
 				return runCtx.Err()
 			}
 		case <-ticker.C:
-			// Periodic rescue: any 'dispatched' row whose runner never
-			// claimed a job (the runner↔job race documented in
-			// architecture.md) becomes eligible after store.DispatchedReplayAge
-			// and gets re-dispatched here. Cheap when nothing is stuck —
-			// PendingJobs returns an empty slice in the steady state.
 			s.replay(runCtx)
 		}
 	}
 }
 
-// scheduleReEnqueue arms a one-shot timer that re-enqueues jobID
-// after capBackoff. The timer is added to pendingTimers up front and
-// removed when the closure fires, so a concurrent stopPendingTimers
-// call can race-free Stop() it during shutdown.
 func (s *Scheduler) scheduleReEnqueue(runCtx context.Context, jobID int64) {
 	var t *time.Timer
 	t = time.AfterFunc(s.capBackoff, func() {
@@ -184,10 +153,8 @@ func (s *Scheduler) dispatch(ctx context.Context, jobID int64) {
 }
 
 func (s *Scheduler) dispatchWithContext(runCtx, drainCtx context.Context, jobID int64) {
-	// Load the job FIRST so non-pending jobs short-circuit immediately —
-	// otherwise we'd keep AfterFunc-re-enqueueing them forever while at
-	// cap. The cap-before-GitHub-API invariant still holds: GetJob is
-	// store-only, no GitHub call yet.
+	// Discard obsolete queue entries before the capacity check to avoid
+	// repeatedly scheduling them while the pool is full.
 	job, err := s.store.GetJob(drainCtx, jobID)
 	if err != nil {
 		s.log.Error("dispatch: GetJob failed; leaving pending", "job_id", jobID, "err", err)
@@ -201,19 +168,8 @@ func (s *Scheduler) dispatchWithContext(runCtx, drainCtx context.Context, jobID 
 		s.log.Debug("dispatch: job no longer rescuable, skipping", "job_id", jobID, "status", job.Status)
 		return
 	}
-	// A 'dispatched' row is only re-dispatchable once it's stale enough
-	// to be a rescue candidate — the same threshold PendingJobs applies
-	// in SQL, though marginally laxer at the exact boundary (age ==
-	// threshold passes here; SQL requires strictly older — both lean
-	// toward allowing a rescue). Without this, a duplicate channel copy
-	// (Enqueue doesn't dedupe: cap backoff and periodic replay both
-	// re-enqueue) popped right after the first copy launched would pass
-	// the status check, see GitHub still reporting 'queued' (the runner
-	// is still booting), and start a second runner that pins a cap slot
-	// until the lifetime sweep clears it. Trade-off: a skipped duplicate
-	// no longer reaches the pre-launch truth check, so a row whose
-	// terminal webhook was lost converges via the replay loop, up to
-	// store.DispatchedReplayAge later — not a stuck row, just slower.
+	// Backoff and replay can enqueue the same ID. GitHub may still report
+	// queued while a runner starts, so enforce the replay window here too.
 	if job.Status == "dispatched" {
 		if age := s.nowFn().Sub(job.UpdatedAt); age < store.DispatchedReplayAge {
 			s.log.Debug("dispatch: dispatched recently, skipping duplicate copy", "job_id", jobID, "age", age)
@@ -221,8 +177,7 @@ func (s *Scheduler) dispatchWithContext(runCtx, drainCtx context.Context, jobID 
 		}
 	}
 
-	// Cap check before any GitHub API call so we never burn rate limit
-	// on a job we can't launch.
+	// Check capacity before spending GitHub API quota.
 	n, err := s.store.ActiveRunnerCount(drainCtx)
 	if err != nil {
 		s.log.Error("dispatch: ActiveRunnerCount failed; leaving pending", "job_id", jobID, "err", err)
@@ -230,12 +185,7 @@ func (s *Scheduler) dispatchWithContext(runCtx, drainCtx context.Context, jobID 
 	}
 	if n >= s.cfg.MaxConcurrentRunners {
 		s.log.Debug("dispatch: at concurrency cap, scheduling re-enqueue", "job_id", jobID, "active", n, "cap", s.cfg.MaxConcurrentRunners, "backoff", s.capBackoff)
-		// Re-enqueue asynchronously so the worker loop keeps draining
-		// other jobs (and observing ctx.Done) instead of parking on a
-		// sleep here. AfterFunc fires on its own goroutine; if ctx is
-		// already cancelled by the time it runs, drop the re-enqueue.
-		// We track the timer so RunWithDrain can stop it on shutdown
-		// before it fires — see stopPendingTimers.
+		// Delay this job without blocking the dispatch loop.
 		s.scheduleReEnqueue(runCtx, jobID)
 		return
 	}
@@ -246,20 +196,8 @@ func (s *Scheduler) dispatchWithContext(runCtx, drainCtx context.Context, jobID 
 		return
 	}
 	if inst == nil {
-		// No installation for this repo. Two ways to land here:
-		//   (a) Installation removal raced us and won — the cancel
-		//       pass missed this row, dispatch should cancel.
-		//   (b) The workflow_job:queued webhook arrived BEFORE the
-		//       installation_repositories:added webhook for the same
-		//       repo (out-of-order delivery is documented). Cancelling
-		//       here would kill a real job whose install event is
-		//       seconds away.
-		//
-		// Distinguish by row age: a fresh row (just inserted) gets the
-		// benefit of the doubt and stays pending so the next replay
-		// tick can re-dispatch it. An old row (past noInstallationCancelAge)
-		// is treated as case (a) and cancelled to break the replay
-		// loop.
+		// A missing mapping can mean a delayed installation event or removal.
+		// Give new jobs a grace period, then cancel to stop indefinite replay.
 		age := s.nowFn().Sub(job.ReceivedAt)
 		if age < s.noInstallationCancelAge {
 			s.log.Warn("dispatch: no installation for repo; leaving young pending row for next replay", "job_id", jobID, "repo", job.Repo, "age", age)
@@ -296,36 +234,17 @@ func (s *Scheduler) dispatchWithContext(runCtx, drainCtx context.Context, jobID 
 		return
 	}
 
-	// Pre-launch truth-of-record check against GitHub. The opening
-	// store.GetJob only saw what webhooks had written; the InstallationToken
-	// + RegistrationToken round-trips above can take seconds, during which
-	// the user may have cancelled the workflow or another runner may have
-	// claimed the job. Without this we'd happily launch a container nobody
-	// is ever going to bind to — straight ghost runner that pins a cap slot
-	// until the reconciler clears it.
+	// The job may have been claimed or cancelled while we fetched tokens.
 	live, err := s.gh.WorkflowJob(drainCtx, instTok, job.Repo, jobID)
 	switch {
 	case err != nil:
-		// API hiccup: stay conservative and proceed. The 60s reconciler +
-		// DispatchedReplayAge will catch a wasted launch; refusing on
-		// transient GitHub errors would create a worse failure mode where
-		// real jobs never dispatch.
+		// A transient lookup failure should not stall the queue.
 		s.log.Warn("dispatch: WorkflowJob check failed; proceeding optimistically", "job_id", jobID, "err", err)
 	case live.NotFound:
-		// Job was deleted/inaccessible. Confirm with a single retry
-		// before acting — a single 404 from a brief GitHub outage or
-		// CDN edge propagation could otherwise wrongly cancel a real
-		// queued job. If the second read still says NotFound, treat as
-		// terminal: mark cancelled so the row stops participating in
-		// replay. conclusion="cancelled" matches the shape of a
-		// webhook-driven cancellation.
+		// Confirm a possibly transient 404 before cancelling the local job.
 		s.log.Info("dispatch: GitHub returned 404 for job; confirming with retry", "job_id", jobID, "repo", job.Repo)
 		confirmed, aborted := confirm404(drainCtx, s.gh, instTok, job.Repo, jobID, s.notFoundConfirmDelay)
 		if aborted {
-			// ctx cancelled mid-confirm — process is shutting down.
-			// Returning here avoids InsertRunner+Launch with a dying
-			// ctx, which would leave a half-created orphan that the
-			// orphan sweep only catches after the grace window.
 			s.log.Info("dispatch: 404 confirm aborted by ctx cancellation; abandoning launch", "job_id", jobID)
 			return
 		}
@@ -354,22 +273,14 @@ func (s *Scheduler) dispatchWithContext(runCtx, drainCtx context.Context, jobID 
 		}
 		return
 	case live.Status != "queued":
-		// Most common case: the job is already in_progress (another runner
-		// won). The launch is wasted work — abort before InsertRunner so we
-		// don't even create a row to clean up.
 		s.log.Info("dispatch: GitHub reports job no longer queued; aborting launch",
 			"job_id", jobID, "github_status", live.Status, "github_conclusion", live.Conclusion)
 		return
 	}
 
-	// Insert before Launch so a crash in between leaves a 'starting' row
-	// for v1.1 reconciliation to clean up.
-	//
-	// Runner labels come from the job, not cfg.RunnerLabels: GitHub matches
-	// queued jobs to runners by intersecting `runs-on` with the runner's
-	// registered labels, so registering with the job's full label set is
-	// what makes the binding happen. cfg.RunnerLabels is admission filter
-	// only (applied at the webhook).
+	// Record the runner before launch so reconciliation can account for it.
+	// Register the job's full label set, including dynamic labels. The pool's
+	// configured labels only control admission.
 	containerName, runnerName := s.nameFn(jobID)
 	rowLabels := job.Labels
 	if err := s.store.InsertRunner(drainCtx, &store.Runner{
@@ -400,17 +311,9 @@ func (s *Scheduler) dispatchWithContext(runCtx, drainCtx context.Context, jobID 
 		return
 	}
 
-	// Advance the job out of 'pending' so a restart's PendingJobs replay
-	// won't re-dispatch it. Conditional on status='pending' so we can't
-	// race with the webhook's `workflow_job: in_progress` (which would
-	// already have written the real runner binding).
+	// The guarded update preserves a binding already written by a webhook.
 	if err := s.store.MarkJobDispatched(drainCtx, jobID); err != nil {
-		// Known residual window: the row stays 'pending', so the
-		// dispatched-age guard above can't stop a queued duplicate copy
-		// from double-launching. Accepted as-is — a store write failing
-		// right after a successful launch is rare, the cost is one
-		// wasted runner bounded by the lifetime sweep, and a retry here
-		// wouldn't cover the crash-between-Launch-and-Mark case anyway.
+		// If this write fails, replay can launch a duplicate before GitHub binds the job.
 		s.log.Error("dispatch: MarkJobDispatched after launch failed", "job_id", jobID, "err", err)
 	}
 	s.log.Info("dispatch: runner launched", "job_id", jobID, "container", containerName, "runner_name", runnerName)
@@ -450,11 +353,7 @@ func (s *Scheduler) launchWithRetry(ctx context.Context, jobID int64, containerN
 	return fmt.Errorf("launch failed after %d attempt(s): %w", maxAttempts, lastErr)
 }
 
-// effectiveContainerPrefix returns the prefix actually used to mint
-// container names. It prefers cfg.ContainerNamePrefix (wired by main()
-// after the per-instance id is loaded from the store) and falls back
-// to the raw RunnerNamePrefix so tests and code paths that construct
-// a Scheduler without going through main() still work.
+// Callers that bypass main may have only the configured prefix.
 func effectiveContainerPrefix(cfg *config.Config) string {
 	if cfg.ContainerNamePrefix != "" {
 		return cfg.ContainerNamePrefix
@@ -462,9 +361,6 @@ func effectiveContainerPrefix(cfg *config.Config) string {
 	return cfg.RunnerNamePrefix
 }
 
-// newNameFn returns a name generator that yields prefix+jobID+hex.
-// Used by both production wiring (cfg.RunnerNamePrefix) and tests
-// that want a stable namespace.
 func newNameFn(prefix string) func(jobID int64) (string, string) {
 	return func(jobID int64) (string, string) {
 		var b [4]byte
@@ -477,30 +373,14 @@ func newNameFn(prefix string) func(jobID int64) (string, string) {
 	}
 }
 
-// confirm404 re-reads the workflow job after a short delay. Returns:
-//   - confirmed=true if the second read also surfaces NotFound or
-//     AuthFailed (cancel the job). Rate-limited responses never reach
-//     here as AuthFailed — the client returns them as plain errors,
-//     which fall through to the optimistic path below.
-//   - confirmed=false, aborted=false: any other outcome — back to
-//     queued or transport error — fall through to the optimistic
-//     launch path.
-//   - confirmed=false, aborted=true: the context was cancelled (the
-//     parent process is shutting down). The caller must NOT proceed
-//     to InsertRunner/Launch, otherwise we'd kick off a docker run
-//     against a dying ctx and leave a half-created orphan that the
-//     orphan sweep only catches after the grace window.
+// confirm404 treats a second 404 or an authorization failure as confirmation.
+// Cancellation aborts dispatch. Other outcomes allow launch.
 func confirm404(ctx context.Context, gh GitHubClient, instTok, repo string, jobID int64, delay time.Duration) (confirmed, aborted bool) {
 	if delay > 0 {
-		// NewTimer + Stop, not time.After: under load the latter
-		// leaves the timer dangling for `delay` whenever ctx wins the
-		// select, which adds avoidable timer churn.
 		t := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
 			if !t.Stop() {
-				// Drain the channel if the timer already fired so a
-				// late receiver doesn't see a stale tick.
 				select {
 				case <-t.C:
 				default:
@@ -515,9 +395,6 @@ func confirm404(ctx context.Context, gh GitHubClient, instTok, repo string, jobI
 	}
 	live, err := gh.WorkflowJob(ctx, instTok, repo, jobID)
 	if err != nil {
-		// Check ctx specifically — Go's HTTP client wraps ctx
-		// cancellation in the returned error and we want to
-		// distinguish that from a real transport flake.
 		if ctx.Err() != nil {
 			return false, true
 		}

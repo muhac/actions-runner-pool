@@ -316,9 +316,7 @@ func TestMarkJobDispatched_OnlyAdvancesPending(t *testing.T) {
 		t.Fatalf("real binding lost: %+v", got)
 	}
 
-	// Now: webhook arrived FIRST (real binding from 'pending'), dispatch's
-	// MarkJobDispatched fires after — it must NOT clobber (status is
-	// already 'in_progress', condition WHERE status='pending' filters out).
+	// A binding that arrives before dispatch finishes must survive the dispatch update.
 	j2 := &Job{ID: 9, Repo: "a/b", Action: "queued", Labels: "x",
 		DedupeKey: "9", Status: "pending"}
 	if _, err := s.InsertJobIfNew(ctx, j2); err != nil {
@@ -374,9 +372,6 @@ func TestMarkJobCompleted_MissingJobNoOp(t *testing.T) {
 	}
 }
 
-// Late writer (duplicate webhook, or the stale-in_progress sweep
-// racing a real webhook) must not clobber the conclusion that won
-// the race.
 func TestMarkJobCompleted_AlreadyCompleted_NoOp(t *testing.T) {
 	s := newStore(t)
 	ctx := context.Background()
@@ -469,9 +464,7 @@ func TestPendingJobs_ReplaysStaleDispatched(t *testing.T) {
 func TestPendingJobs_Order(t *testing.T) {
 	s := newStore(t)
 	ctx := context.Background()
-	// Insert in any order, then explicitly stamp distinct received_at so
-	// the test does not depend on wall-clock sleeps or sqlite's
-	// second-precision CURRENT_TIMESTAMP.
+	// Use distinct timestamps to test receive order independently of insertion order.
 	for _, id := range []int64{3, 1, 2} {
 		j := &Job{ID: id, Repo: "a/b", Action: "queued", Labels: "x",
 			DedupeKey: itoa(id), Status: "pending"}
@@ -565,10 +558,6 @@ func TestUpdateRunnerStatusByName_MatchesRunnerNameNotContainer(t *testing.T) {
 	}
 }
 
-// CancelJobIfPending must NOT overwrite a row that's already
-// terminal — that's the entire point: a concurrent webhook may have
-// written the real conclusion (success/failure/cancelled), and
-// dispatch's defensive cancel paths must yield to that truth.
 func TestCancelJobIfPending_SkipsTerminalRows(t *testing.T) {
 	s := newStore(t)
 	ctx := context.Background()
@@ -613,10 +602,6 @@ func TestCancelJobIfPending_SkipsTerminalRows(t *testing.T) {
 	}
 }
 
-// Repo-scoped cancel: only pending/dispatched rows for that repo
-// transition; rows for other repos and rows already in terminal states
-// must be left alone (otherwise we'd retroactively rewrite history of
-// jobs that already ran).
 func TestCancelPendingJobsForRepo_OnlyPendingAndDispatched(t *testing.T) {
 	s := newStore(t)
 	ctx := context.Background()

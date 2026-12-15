@@ -29,7 +29,7 @@ type RepoInstallation struct {
 	InstallationID int64
 }
 
-// Job represents a GitHub workflow job in the queue or running.
+// Job records a workflow job and its local scheduling state.
 type Job struct {
 	ID           int64
 	Repo         string
@@ -49,20 +49,16 @@ type Job struct {
 	UpdatedAt    time.Time
 }
 
-// JobStatuses and RunnerStatuses enumerate all well-known status values.
-// They are used by the metrics collector to guarantee stable label cardinality
-// (zero-valued series are emitted for statuses absent from the DB).
+// JobStatuses and RunnerStatuses keep zero-count series visible in metrics.
 var JobStatuses = []string{"pending", "dispatched", "in_progress", "completed"}
 var RunnerStatuses = []string{"starting", "idle", "busy", "finished"}
 
-// JobListFilter provides query criteria for listing jobs.
 type JobListFilter struct {
 	Statuses []string
 	Repo     string
 	Limit    int
 }
 
-// Summary summarizes runner and job counts by status.
 type Summary struct {
 	JobsByStatus    map[string]int64
 	RunnersByStatus map[string]int64

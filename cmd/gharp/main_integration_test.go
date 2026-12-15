@@ -54,13 +54,7 @@ func startBinary(t *testing.T) (baseURL, dbPath string) {
 		"BASE_URL=http://127.0.0.1:"+port,
 		"STORE_DSN=file:"+dbPath,
 		"LOG_LEVEL=warn",
-		// Isolate the reconciler's orphan sweep to a per-test
-		// namespace. Without this, the binary's reconciler would
-		// scan the host docker daemon for "gharp-" containers and
-		// happily docker rm -f ANY container on the host with that
-		// prefix — including the self-hosted runner the test itself
-		// is running in. Using a unique prefix keeps the sweep
-		// confined to containers this test would have created.
+		// Keep cleanup isolated from other runners on a shared Docker host.
 		"RUNNER_NAME_PREFIX=gharp-it-"+t.Name()+"-",
 	)
 	stderr, err := cmd.StderrPipe()
@@ -182,9 +176,6 @@ func TestIntegration_InstallationEvent_PopulatesTables(t *testing.T) {
 func TestIntegration_WorkflowJobQueued_InsertsJob(t *testing.T) {
 	baseURL, dbPath := startBinary(t)
 
-	// First seed the installation->repo mapping so InstallationForRepo works
-	// in any future flows; webhook also lazy-writes it but doing it here
-	// makes the test order-independent.
 	instBody, _ := json.Marshal(map[string]any{
 		"action": "created",
 		"installation": map[string]any{
@@ -254,9 +245,6 @@ func TestIntegration_BadSignature_401(t *testing.T) {
 	}
 }
 
-// freePort is also defined in main_smoke_test.go; we redeclare locally
-// because the two test files have disjoint build tags (smoke vs
-// integration) and are never compiled together.
 func freePort() (string, error) {
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

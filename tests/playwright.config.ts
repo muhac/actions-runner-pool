@@ -17,12 +17,10 @@ export default defineConfig({
   projects: [
     {
       name: "chromium",
-      // Installed Chrome: no browser download, nothing to keep in sync with @playwright/test.
       use: { ...devices["Desktop Chrome"], channel: "chrome" },
     },
   ],
 
-  // Start the Go devserver before running tests.
   webServer: {
     command: "go run ./devserver",
     url: "http://127.0.0.1:18080/healthz",
