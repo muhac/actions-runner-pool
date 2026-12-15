@@ -1,27 +1,9 @@
 #!/usr/bin/env python3
-"""Build the GitHub Pages demo from the live dashboard template.
+"""Prepare the dashboard template and CSS for GitHub Pages.
 
-The repository ships exactly one dashboard template at
-internal/httpapi/handlers/templates/dashboard.html. This script
-applies three minimal patches so that template can run as a
-standalone, no-backend demo on GitHub Pages:
-
-  1. Rewrite the absolute /css/ link to a relative path so it resolves
-     under the Pages subpath (gharp normally serves CSS from /css/,
-     Pages serves from /<repo>/demo/).
-  2. Inject a banner identifying this as a demo build (and pointing
-     readers back at the source repo).
-  3. Inject a fetch() shim that serves canned /stats and /jobs
-     responses, plus mutates an in-memory job list when Cancel /
-     Retry are clicked so the buttons actually do something visible.
-
-The script is intentionally fail-fast: each anchor must occur exactly
-once in the source. If a future template change moves the CSS link
-or the script tag, the build breaks loudly in CI rather than silently
-shipping a misconfigured demo.
-
-Usage:
-    python3 scripts/build-demo.py [output_dir]   # default: ./site
+Run python3 scripts/build-demo.py [output_dir] (default ./site).
+The patcher checks its insertion points but leaves Go template actions
+unrendered, including those inside the dashboard script.
 """
 
 from __future__ import annotations
@@ -36,8 +18,6 @@ CSS = REPO / "internal/httpapi/handlers/templates/css/pico.green.min.css"
 OUT_ROOT = Path(sys.argv[1]) if len(sys.argv) > 1 else REPO / "site"
 OUT_DIR = OUT_ROOT / "demo"
 
-# Banner is plain HTML so it doesn't depend on any class from the
-# template; styled inline so it can't drift if dashboard CSS evolves.
 BANNER = """\
 <aside style="background:#fff8c5;border-bottom:1px solid #d4a72c;padding:0.5rem 1rem;text-align:center;font-size:0.85rem;color:#6b4d00;">
   🪉 Live demo — UI only, mock data, no backend.
@@ -45,10 +25,7 @@ BANNER = """\
 </aside>
 """
 
-# Mock shim is injected before the dashboard's own <script>. It
-# monkey-patches window.fetch and seeds an in-memory job list. The
-# dashboard's apiFetch() goes through fetch() so it sees the mocks
-# transparently — no changes to the dashboard JS needed.
+# Install the mock before the dashboard's first API request.
 SHIM = r"""<script>
 (() => {
   const NOW = Date.now();
@@ -207,7 +184,7 @@ SHIM = r"""<script>
 
 
 def patch(html: str) -> str:
-    """Apply the three string patches; raise on any anchor mismatch."""
+    """Require each insertion point to occur exactly once."""
     css_anchor = 'href="/css/pico.green.min.css"'
     body_anchor = "<body>"
     script_anchor = "  <script>"
