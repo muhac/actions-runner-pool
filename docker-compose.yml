@@ -19,8 +19,8 @@ services:
       RUNNER_WORKDIR_ROOT: /tmp/gharp
       # Bearer token for the admin/JSON APIs (dashboard, /jobs, /stats,
       # retry/cancel). Read from the host env or .env (see .env.example).
-      # Empty value = no auth, dashboard fully open. Must be set on any
-      # internet-reachable deployment.
+      # Empty value = anyone who can reach gharp can read them, and
+      # retry/cancel/credential rotation stay disabled.
       ADMIN_TOKEN: "${ADMIN_TOKEN:-}"
       # Optional fixed token for the setup link (/setup?token=...). Empty
       # = gharp generates one on every start and prints the link to its

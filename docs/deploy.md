@@ -254,6 +254,11 @@ file at `/data/gharp.db`). Snapshot the volume with `docker run --rm
 or use `sqlite3 .backup` from a sidecar container that has the
 `sqlite` package installed (the gharp image itself does not).
 
+The database contains the App's private key, so gharp keeps the file
+at mode `0600`. A sidecar has to run as the user gharp runs as (root
+in the published image) to read it, and a backup deserves the same
+care as the key itself.
+
 ### Rotating credentials
 
 `webhook_secret`, the App's private key (`pem`), and the OAuth
