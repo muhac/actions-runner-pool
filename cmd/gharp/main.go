@@ -130,11 +130,7 @@ func run() error {
 		}
 	}()
 
-	srv := &http.Server{
-		Addr:              ":" + cfg.Port,
-		Handler:           httpapi.NewRouter(cfg, st, gh, sch, log),
-		ReadHeaderTimeout: 10 * time.Second,
-	}
+	srv := newHTTPServer(":"+cfg.Port, httpapi.NewRouter(cfg, st, gh, sch, log))
 
 	go func() {
 		<-signalCtx.Done()
