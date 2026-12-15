@@ -1,183 +1,79 @@
 # Credential rotation
 
-gharp's GitHub App credentials (`webhook_secret`, `pem`, `client_secret`)
-are populated once during the manifest-flow setup at `/setup` and
-persisted in the `app_config` table. Until v1.3 (or whatever release
-introduces this endpoint), the only path to rotate any of them was to
-delete the DB row, delete the GitHub App, and re-run `/setup` — painful
-during a compliance window or a suspected leak.
+After setup, use **Admin → Rotate credentials** on the dashboard or
+`PATCH /admin/app-config` to update gharp's copy of a GitHub App secret.
+Set both `ADMIN_TOKEN` and `ALLOW_ADMIN_EDIT=true` to enable writes.
+[Access rules](configuration.md#admin-access) apply to both interfaces.
 
-This page documents the rotation endpoint that replaces that workflow.
+## Rotation order
 
-## Endpoint
+- **Webhook secret** — Change the secret in the GitHub App settings and
+  immediately enter the same value in gharp. While the values differ, gharp
+  rejects deliveries with `401`. Check **Recent deliveries** in GitHub and
+  [redeliver failed events](https://docs.github.com/en/webhooks/using-webhooks/handling-failed-webhook-deliveries)
+  once the secrets match. GitHub does not retry them automatically.
+- **Private key** — [Generate a key for the same App](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/managing-private-keys-for-github-apps),
+  upload the PEM to gharp, and verify a fresh installation token can be
+  issued before deleting the old key on GitHub. A successful job can use
+  a cached token. If the old key leaked, revoke it on GitHub immediately.
+- **Client secret** — Update the stored copy after rotating it on GitHub.
+  gharp does not use it to verify webhooks or dispatch runners.
 
-```
-PATCH /admin/app-config
-Authorization: Bearer <ADMIN_TOKEN>
-Content-Type: application/json
+No restart is required. Each webhook reads the stored secret, and new App
+JWTs use the updated private key. Rotation leaves the installation token
+cache intact. gharp reuses each token until five minutes before its reported
+expiry.
 
-{
-  "webhook_secret": "<new-secret>",   // optional
-  "pem":            "<new-pem>",      // optional
-  "client_secret":  "<new-secret>"    // optional
-}
-```
+## Request
 
-Each field is independent. Send any subset; omitted fields are left
-untouched.
+Send a JSON object with at least one of these fields. Omitted fields stay
+unchanged. **Updates are applied individually in the order below.** If a
+later field fails validation or storage, earlier changes persist. Send one
+field per request to make failures easier to recover from.
 
-## Prerequisites
-
-- **`ALLOW_ADMIN_EDIT=true`** must be set in gharp's environment. With
-  the default `false`, the endpoint returns `403 Forbidden`. This is a
-  deliberate kill-switch: an accidentally-leaked `ADMIN_TOKEN` should
-  not, on its own, be enough to rotate credentials.
-- **`ADMIN_TOKEN`** must be set in gharp's environment. The flag
-  (`ALLOW_ADMIN_EDIT`) alone does *not* authenticate callers, so
-  while `ADMIN_TOKEN` is empty the endpoint returns `403 Forbidden`
-  whatever the flag says.
-  See [configuration.md](./configuration.md#auth-ordering).
-- gharp must already be set up (`app_config` row present). The endpoint
-  returns `409 Conflict` if you haven't run `/setup` yet.
-
-## Validation
-
-| Field | Rules |
+| Field | Validation |
 | --- | --- |
-| `webhook_secret` | trimmed, length ≥ 16. Sending the current value is a no-op (returns 200 with `rotated: []`, no DB write). |
-| `pem` | must parse as an RSA private key (PKCS#1 PEM). Whitespace around the value is preserved; an all-whitespace value is rejected. |
-| `client_secret` | non-empty after trim. |
+| `webhook_secret` | At least 16 bytes after trimming whitespace. |
+| `pem` | PEM-encoded RSA private key (PKCS#1 or PKCS#8). Formatting changes alone leave the stored key unchanged. |
+| `client_secret` | Nonempty after trimming whitespace. |
+
+With `BASE_URL`, `ADMIN_TOKEN` and `NEW_WEBHOOK_SECRET` exported, use
+`jq` to encode the new secret or a multiline PEM file.
+
+```sh
+jq -n '{webhook_secret: env.NEW_WEBHOOK_SECRET}' |
+  curl -X PATCH "$BASE_URL/admin/app-config" \
+    -H "Authorization: Bearer $ADMIN_TOKEN" \
+    -H "Content-Type: application/json" --data-binary @-
+
+jq -Rs '{pem: .}' < ./new-private-key.pem |
+  curl -X PATCH "$BASE_URL/admin/app-config" \
+    -H "Authorization: Bearer $ADMIN_TOKEN" \
+    -H "Content-Type: application/json" --data-binary @-
+```
 
 ## Response
 
+`rotated` lists changed fields. Sending an unchanged value returns `200`
+with `rotated: []`. Each fingerprint contains the first 12 hex digits of
+the stored value's SHA-256 digest, or an empty string for an absent value.
+
 ```json
 {
-  "rotated": ["webhook_secret", "pem"],
+  "rotated": ["pem"],
   "webhook_secret_fingerprint": "sha256:abcdef012345",
-  "pem_fingerprint":            "sha256:0123abcdef67",
-  "client_secret_fingerprint":  "sha256:fedcba987654"
+  "pem_fingerprint": "sha256:0123abcdef67",
+  "client_secret_fingerprint": "sha256:fedcba987654"
 }
 ```
 
-`rotated` lists the fields that actually changed (an absent field or a
-no-op value won't appear). Fingerprints are the first 12 hex chars of
-`sha256(value)` for each currently-stored field — enough to confirm
-which version is live without re-exposing the secret.
-
-## Hot-swap behavior
-
-Every consumer reads the relevant `app_config` field fresh from the
-store on each request, so the new value is in effect immediately
-without a restart:
-
-| Field | Read site |
-| --- | --- |
-| `webhook_secret` | every incoming webhook signature check (`internal/httpapi/handlers/webhook.go`) |
-| `pem` | every JWT mint (scheduler dispatch, reconciler sweeps) |
-| `client_secret` | not read at runtime (used only during the initial OAuth manifest exchange); kept rotatable for completeness and compliance |
-
-### Caveat: installation tokens after PEM rotation
-
-The PEM only signs the App-level JWT; the **installation tokens**
-that JWT mints are issued by GitHub and remain valid until their
-GitHub-side expiry (~1 hour) regardless of which PEM signed the
-mint request. gharp caches installation tokens at
-`internal/github/client.go` to stay under the App's rate limit. After
-a PEM rotation:
-
-- gharp's next JWT mint uses the new PEM automatically (read fresh
-  from the store) — no restart needed.
-- Already-cached installation tokens stay usable until their natural
-  expiry. This is harmless: those tokens were issued legitimately
-  and would have been usable anyway.
-- **If you suspect the old PEM is leaked**, rotating in gharp is
-  *not* sufficient. An attacker holding the leaked PEM can mint
-  fresh JWTs and request installation tokens directly from GitHub
-  without going through gharp at all. The only way to truly stop
-  the leaked PEM from being usable is to **delete it in the GitHub
-  App's settings** (App settings → Private keys → trash icon next
-  to the old key). gharp's rotation endpoint cannot do that for
-  you — GitHub doesn't expose a public API to delete App private
-  keys.
-
-## Ordering (important for `webhook_secret`)
-
-GitHub signs webhooks with a single secret at a time — when you change
-the secret on GitHub's side, in-flight events still in their delivery
-queue may have been signed with the old one. Recommended sequence:
-
-1. **GitHub first.** In the App settings, generate or paste the new
-   webhook secret. From this moment GitHub will sign new deliveries
-   with the new secret.
-2. **gharp within a few minutes.** PATCH the same value to
-   `/admin/app-config`. Until gharp catches up, signature checks fail
-   and return `401 Unauthorized`; GitHub redelivers failed events
-   automatically (up to ~24 hours), so a small window is safe.
-
-For `pem`, GitHub keeps both old and new keys valid simultaneously
-during a transition — the order is forgiving:
-
-1. Generate a new key in the App settings (GitHub gives you a fresh
-   `.pem` to download).
-2. PATCH it to gharp.
-3. Verify by triggering any workflow; if the dispatch path works (look
-   for new installation tokens minting cleanly), delete the old key in
-   App settings.
-
-For `client_secret`, the rotation is offline — nothing in the running
-gharp uses it after setup. Just keep gharp's stored copy in sync with
-GitHub's so a future re-run of `/setup` would succeed.
-
-## curl recipes
-
-Rotate one field:
-
-```sh
-curl -X PATCH "$BASE_URL/admin/app-config" \
-     -H "Authorization: Bearer $ADMIN_TOKEN" \
-     -H "Content-Type: application/json" \
-     -d '{"webhook_secret":"the-new-value-of-at-least-16-chars"}'
-```
-
-Rotate PEM from a file (multi-line value):
-
-```sh
-curl -X PATCH "$BASE_URL/admin/app-config" \
-     -H "Authorization: Bearer $ADMIN_TOKEN" \
-     -H "Content-Type: application/json" \
-     --data @<(jq -Rs '{pem: .}' < ./new-private-key.pem)
-```
-
-Rotate everything in one call (useful right after creating a fresh App
-in GitHub):
-
-```sh
-curl -X PATCH "$BASE_URL/admin/app-config" \
-     -H "Authorization: Bearer $ADMIN_TOKEN" \
-     -H "Content-Type: application/json" \
-     --data @<(jq -nR --arg ws "$NEW_WEBHOOK_SECRET" \
-                       --arg cs "$NEW_CLIENT_SECRET" \
-                       --rawfile pem ./new-private-key.pem \
-                       '{webhook_secret:$ws, pem:$pem, client_secret:$cs}')
-```
-
-## Response codes
-
 | Code | Meaning |
 | --- | --- |
-| 200 | Rotation succeeded (or was a no-op). `rotated` lists what actually changed. |
-| 400 | Validation failed (bad PEM, too-short secret, unknown JSON field, empty body, etc.). |
-| 401 | `ADMIN_TOKEN` is set and the bearer is missing or wrong. Checked **first**, regardless of `ALLOW_ADMIN_EDIT` — see the "Prerequisites" section above. |
-| 403 | Bearer is valid **and** `ALLOW_ADMIN_EDIT` is false, or `ADMIN_TOKEN` is unset. The body says which; set the missing one in gharp's env, then retry. |
-| 409 | No `app_config` row exists. Run `/setup` to bootstrap before rotating. |
-| 413 | Body exceeded 64 KiB. |
-| 415 | `Content-Type` is not `application/json`. |
-| 500 | Store error (logged server-side). Safe to retry. |
-
-## Dashboard UI
-
-The dashboard at `/` includes a **Rotate credentials** section with one
-form per rotatable field. The form posts to the same PATCH endpoint and
-shows the returned fingerprint on success. Submit buttons render
-disabled (server-side) when `ALLOW_ADMIN_EDIT` is off or `ADMIN_TOKEN`
-is unset, with a banner explaining how to unlock writes.
+| 200 | Request succeeded, including unchanged values. |
+| 400 | Invalid JSON, unknown field, missing fields or invalid value. |
+| 401 | Configured bearer token missing from the request or incorrect. |
+| 403 | Admin writes disabled. |
+| 409 | No stored App. Complete setup first. |
+| 413 | Request exceeds 64 KiB. |
+| 415 | Expected `Content-Type: application/json`. |
+| 500 | Store error. Check the server log and which fields changed. |

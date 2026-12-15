@@ -25,24 +25,12 @@
     </header>
 
     <article>
-      <p>Click below to create a GitHub App scoped to <code>{{.BaseURL}}</code>.
-         You'll be redirected to GitHub to confirm permissions; after creation,
-         GitHub sends you back here to finish bootstrap.</p>
+      <p>Create a GitHub App for <code>{{.BaseURL}}</code>. GitHub will ask
+         you to confirm permissions and redirect you here to finish setup.</p>
 
       <small>
-        On GitHub's "Create App" page, leave the name as-is. Renaming changes the
-        slug and breaks the install shortcut shown on the next step (gharp itself
-        keeps working — the link just becomes stale).
-      </small>
-
-      <hr>
-
-      <small>
-        If you see <em>"name is already taken"</em>, you have a previous gharp App
-        for this URL.
-        <a target="_blank" rel="noopener"
-           href="https://docs.github.com/en/apps/maintaining-github-apps/deleting-a-github-app#deleting-a-github-app">Delete the old App</a>
-        first, then come back and click again.
+        If the suggested name is taken, choose a unique name on GitHub.
+        gharp saves the App's slug when you finish setup.
       </small>
 
       <footer>

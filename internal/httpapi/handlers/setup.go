@@ -32,17 +32,14 @@ const (
 
 // SetupHandler manages the app installation setup flow.
 type SetupHandler struct {
-	Cfg   *config.Config
-	Store store.Store
-	// States must be the instance the CallbackHandler verifies with.
+	Cfg    *config.Config
+	Store  store.Store
 	States *SetupStates
 	Log    *slog.Logger
 }
 
-// Get renders the setup page or completion page depending on installation state.
-// If app_config exists and BaseURL matches, renders the done page with install link.
-// Otherwise renders the manifest creation form, but only for a request that
-// carries the setup token from the startup log; anyone else gets the locked page.
+// Get shows the install link for a configured App. Starting a manifest
+// flow requires the setup token, including after a base URL change.
 func (h *SetupHandler) Get(w http.ResponseWriter, r *http.Request) {
 	// A bookmarked setup URL can still carry the token after installation.
 	w.Header().Set("Cache-Control", "no-store")
@@ -60,9 +57,6 @@ func (h *SetupHandler) Get(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// From here on the page starts a flow that ends with an App being
-	// stored, or replaced after a BASE_URL change. The route itself has no
-	// authentication, so the token is what limits that to the operator.
 	if !h.tokenMatches(r.URL.Query().Get("token")) {
 		h.renderLocked(w)
 		return
@@ -104,8 +98,7 @@ func (h *SetupHandler) Get(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// tokenMatches reports whether got is the configured setup token. An
-// unset token matches nothing, so a handler wired without one is locked.
+// An empty configured token locks setup.
 func (h *SetupHandler) tokenMatches(got string) bool {
 	want := h.Cfg.SetupToken
 	if want == "" || got == "" {

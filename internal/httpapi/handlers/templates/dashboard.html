@@ -170,9 +170,6 @@
       font-weight: 600;
       min-width: 6rem;
     }
-    /* Backgrounds are desaturated against the GitHub palette so the
-       table row reads first and the status pill recedes; text/border
-       keep enough hue to be unambiguous at a glance. */
     .badge.pending     { color: #6b4d00; border-color: #d4c79a; background: #f1ecdb; }
     .badge.dispatched  { color: #0a4f9c; border-color: #b6cae0; background: #e6edf4; }
     .badge.in_progress { color: #155b29; border-color: #b8d4c1; background: #e6ede8; }
@@ -181,12 +178,8 @@
 
     .row-actions { display: flex; gap: 0.4rem; }
     .row-actions button { margin: 0; padding: 0.25rem 0.65rem; font-size: 0.8rem; min-width: 4.5rem; }
-    /* When the cell has no actionable button (e.g. an in_progress row),
-       the placeholder dash should sit centered rather than left-aligned
-       against the column edge. */
     .row-actions.empty { justify-content: center; }
 
-    /* Auth + alert articles render compactly. */
     .auth-panel form {
       display: grid;
       grid-template-columns: minmax(220px, 1fr) auto auto;
@@ -201,7 +194,6 @@
       color: #cf222e;
     }
 
-    /* Read-only banner shown when ALLOW_ADMIN_EDIT is false. */
     .readonly-banner {
       border-color: #d4c79a;
       background: #fbf7e2;
@@ -287,11 +279,9 @@
 
       <h3 class="admin-section-title">Rotate credentials</h3>
       <p class="rotate-intro">
-        Rotate on GitHub first (App settings → Webhook secret / Private keys / Client secret),
-        then paste the new value below within a few minutes. GitHub redelivers signature-failed
-        webhooks, so a small window during rotation is safe. Successful rotations show a
-        <code>sha256:</code> fingerprint of the live value so you can confirm without exposing
-        the secret.
+        Update the credential in GitHub App settings first, then paste the new value here.
+        After changing the webhook secret, check Recent deliveries on GitHub and manually
+        redeliver any failed events.
       </p>
 
       <form id="rotateWebhookForm" data-field="webhook_secret">
@@ -422,9 +412,6 @@
   <script>
     const tokenKey = "gharp.adminToken";
     const refreshMs = 10000;
-    // Server-rendered so the JS path can mirror the server's
-    // authorization decision and avoid building disabled-looking
-    // controls that would still fire a request.
     const allowAdminEdit = {{if .AllowAdminEdit}}true{{else}}false{{end}};
     let refreshTimer = null;
     let isLoading = false;
@@ -577,9 +564,7 @@
 
       for (const job of jobs) {
         const row = document.createElement("tr");
-        // Actions column is hidden entirely when writes are disabled —
-        // mirrors the conditional <th>Actions</th> in the template so
-        // the column count matches.
+        // Match the conditional Actions header.
         const cells = allowAdminEdit
           ? [actionsCell(job), cell(statusBadge(job)), repoCell(job), workflowCell(job), runnerCell(job), updatedCell(job.updated_at)]
           : [cell(statusBadge(job)), repoCell(job), workflowCell(job), runnerCell(job), updatedCell(job.updated_at)];
@@ -588,8 +573,6 @@
       }
     }
 
-    // Two-line cell helper: primary text on top, muted secondary
-    // text (job name, run #, time of day, etc.) directly below.
     function stackedCell(primary, secondary, options = {}) {
       const td = document.createElement("td");
       td.textContent = primary || "-";
@@ -691,10 +674,6 @@
     }
 
     function actionButton(label, action, id, variant) {
-      // Caller guarantees allowAdminEdit is true (renderJobs skips the
-      // actions cell entirely otherwise), so we don't need a disabled
-      // fallback path here. The column header is also conditionally
-      // omitted from the template, keeping the column count consistent.
       const button = document.createElement("button");
       button.type = "button";
       if (variant) {
@@ -772,9 +751,6 @@
       }
     });
 
-    // Rotate-credentials forms. Each form submits one field — partial
-    // PATCH means an absent field is left untouched server-side, which
-    // matches the per-field "rotate this and only this" UX.
     function wireRotateForm(formID, inputID) {
       const form = document.getElementById(formID);
       if (!form) return;

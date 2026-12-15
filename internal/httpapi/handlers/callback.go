@@ -13,23 +13,20 @@ import (
 	"github.com/muhac/actions-runner-pool/internal/store"
 )
 
-// codeConverter is the subset of *github.Client the callback handler needs;
-// extracted so tests can pass a fake without standing up an httptest server.
 type codeConverter interface {
 	ConvertCode(ctx context.Context, code string) (*github.AppCredentials, error)
 }
 
-// CallbackHandler handles GitHub OAuth callback during app installation.
+// CallbackHandler exchanges the GitHub App manifest code for credentials.
 type CallbackHandler struct {
 	Cfg    *config.Config
 	Store  store.Store
 	GitHub codeConverter
-	// States must verify what the SetupHandler issues: same instance.
 	States *SetupStates
 	Log    *slog.Logger
 }
 
-// Get handles the OAuth callback from GitHub app installation.
+// Get verifies the setup state before exchanging the code.
 func (h *CallbackHandler) Get(w http.ResponseWriter, r *http.Request) {
 	state := r.URL.Query().Get("state")
 	code := r.URL.Query().Get("code")
@@ -38,10 +35,7 @@ func (h *CallbackHandler) Get(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Checked before anything the request supplies: this route has no
-	// authentication, so once an App is configured for this base URL
-	// nothing a caller sends may replace it. Mirrors the condition /setup
-	// uses to decide whether to offer the manifest form.
+	// Refuse replacement before spending a single-use manifest code.
 	existing, err := h.Store.GetAppConfig(r.Context())
 	if err != nil {
 		h.logError("load app config", err)
@@ -62,9 +56,7 @@ func (h *CallbackHandler) Get(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "state mismatch", http.StatusBadRequest)
 		return
 	}
-	// The comparison above only ties the request to the browser holding
-	// the cookie; both values are the caller's. Whether the flow is one
-	// this server started is decided here.
+	// The caller supplies both cookie and query. Only the signature proves issuance.
 	if !h.States.Valid(state) {
 		http.Error(w, "unknown or expired state; restart from /setup", http.StatusBadRequest)
 		return
@@ -110,10 +102,7 @@ func (h *CallbackHandler) Get(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Clear the state cookie: the flow is over. The state itself stays
-	// valid until it expires, which is what lets a failed exchange or
-	// write above be retried by reloading the callback; now that the App
-	// is stored, the configured-App check refuses any reuse.
+	// Keep the cookie until setup succeeds so transient failures can be retried.
 	http.SetCookie(w, &http.Cookie{
 		Name:     stateCookie,
 		Value:    "",

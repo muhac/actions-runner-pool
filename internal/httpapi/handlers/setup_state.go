@@ -15,34 +15,20 @@ const (
 	setupStatePayloadLen = setupStateNonceLen + 8 // nonce + expiry (unix seconds)
 )
 
-// SetupStates issues the state values /setup hands out and tells the
-// callback whether a state is one this server issued. The cookie alone
-// cannot: the request supplies it together with the query parameter it is
-// compared against.
-//
-// A state is a random nonce and an expiry, signed with a server-side key.
-// Nothing is stored per state. /setup is reachable without authentication,
-// so a table of issued states would be something its callers could fill up
-// or evict from, breaking a setup in progress.
-//
-// States are therefore not single-use: one stays valid until it expires,
-// which lets a callback that failed after GitHub created the App be
-// retried. Reuse after setup is refused by the configured-App check in the
-// callback, not here.
+// SetupStates signs a nonce and expiry so callbacks can be verified without
+// storing each state. A valid state can be reused until expiry, but the
+// callback refuses to replace an App configured for the current URL.
 type SetupStates struct {
 	key []byte
 	now func() time.Time
 }
 
-// NewSetupStates returns a SetupStates that signs with key. The setup and
-// callback handlers must share one instance. An empty key is replaced by a
-// random one, which makes issued states die with the process.
+// NewSetupStates uses a process-local key if none is supplied.
+// Setup and callback handlers must share a signing key.
 func NewSetupStates(key []byte) *SetupStates {
 	if len(key) == 0 {
 		key = make([]byte, sha256.Size)
-		// crypto/rand.Read does not fail on supported platforms; a
-		// predictable key would let anyone mint states, so do not run
-		// with one.
+		// Never fall back to a predictable signing key.
 		if _, err := rand.Read(key); err != nil {
 			panic("handlers: generate setup state key: " + err.Error())
 		}

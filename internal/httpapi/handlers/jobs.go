@@ -30,7 +30,7 @@ type jobsEnqueuer interface {
 	Enqueue(jobID int64)
 }
 
-// JobsHandler serves runner and job status information.
+// JobsHandler serves job queries and local scheduling controls.
 type JobsHandler struct {
 	Cfg       *config.Config
 	Store     store.Store
@@ -228,30 +228,8 @@ func authorizedBearer(cfg *config.Config, authHeader string) bool {
 	return subtle.ConstantTimeCompare([]byte(provided), []byte(cfg.AdminToken)) == 1
 }
 
-// adminWriteDenied reports the HTTP status a mutating admin endpoint
-// should return when the caller is not allowed to write, or 0 if the
-// caller is allowed. Split into a single helper so the read-only flag
-// (`ALLOW_ADMIN_EDIT`) and the bearer-token check share one auth
-// surface: 401 means "wrong/missing credentials", 403 means
-// "credentials fine but writes are disabled at this deployment".
-//
-// Ordering: bearer first, flag second. Matches RFC 7235 / OWASP
-// guidance (authenticate before authorize) and — more practically —
-// keeps the dashboard's auth-prompt flow working: the JS `apiFetch`
-// only triggers the token-entry panel on 401. If we returned 403 to
-// an unauthenticated caller, an operator with ADMIN_TOKEN configured
-// but no token entered would never get prompted; they'd just see a
-// confusing "writes disabled" error.
-//
-// The 401-before-403 ordering does mean an attacker without a token
-// can't distinguish "endpoint exists but writes disabled" from
-// "endpoint exists and writes enabled" — both look like 401. That's
-// the correct property: identity is checked before any
-// authorization detail is leaked.
-//
-// Writes also stay off while ADMIN_TOKEN is empty, whatever the flag
-// says: authorizedBearer lets everyone through in that case, so the
-// flag alone would open the write endpoints to any caller.
+// adminWriteDenied returns zero for authorized writes. Authenticate first
+// so the dashboard can prompt for a token on 401 even when writes are off.
 func adminWriteDenied(cfg *config.Config, authHeader string) int {
 	if !authorizedBearer(cfg, authHeader) {
 		return http.StatusUnauthorized
@@ -262,9 +240,6 @@ func adminWriteDenied(cfg *config.Config, authHeader string) int {
 	return 0
 }
 
-// writeAdminAuthError writes the canonical body and headers for the
-// status code returned by adminWriteDenied. Centralised so the
-// WWW-Authenticate hint stays in sync with the status code.
 func writeAdminAuthError(w http.ResponseWriter, cfg *config.Config, status int) {
 	switch status {
 	case http.StatusUnauthorized:

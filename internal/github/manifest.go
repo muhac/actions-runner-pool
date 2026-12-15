@@ -34,10 +34,7 @@ type AppCredentials struct {
 // BuildManifest creates a GitHub App manifest for the given base URL.
 func BuildManifest(baseURL string) Manifest {
 	return Manifest{
-		// GitHub App names are globally unique; suffix the BaseURL hash so
-		// two unrelated gharp deployments don't collide. Users can rename
-		// in the GitHub UI; the slug returned by ConvertCode is what we
-		// actually use afterwards.
+		// Derive a default name per deployment. GitHub returns the final slug.
 		Name: "gharp-" + nameSuffix(baseURL),
 		URL:  baseURL,
 		HookAttributes: map[string]string{
@@ -50,25 +47,17 @@ func BuildManifest(baseURL string) Manifest {
 			"actions":        "read",
 			"metadata":       "read",
 		},
-		// installation / installation_repositories are NOT listed here:
-		// GitHub treats them as built-in App lifecycle events that fire
-		// automatically once the App is installed. Including them makes
-		// the manifest fail validation ("Default events unsupported").
-		// They still arrive at our webhook and we still handle them.
+		// GitHub sends installation events automatically and rejects them here.
 		DefaultEvents: []string{"workflow_job"},
 	}
 }
 
-// nameSuffix returns the first 6 hex chars of sha256(baseURL) — short enough
-// to keep the App name readable and unique enough to not collide.
 func nameSuffix(baseURL string) string {
 	h := sha256.Sum256([]byte(baseURL))
 	return hex.EncodeToString(h[:])[:6]
 }
 
-// ConvertCode exchanges a temporary installation code for App credentials.
-// Calls POST /app-manifests/{code}/conversions with no auth header.
-// The code is single-use and expires in ~10 minutes.
+// ConvertCode exchanges a single-use manifest code for App credentials.
 func (c *Client) ConvertCode(ctx context.Context, code string) (*AppCredentials, error) {
 	endpoint := fmt.Sprintf("%s/app-manifests/%s/conversions", c.cfg.GitHubAPIBase, url.PathEscape(code))
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, nil)
