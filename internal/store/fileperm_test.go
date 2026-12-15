@@ -120,6 +120,25 @@ func TestOpenSQLite_MemoryDSNCreatesNoFile(t *testing.T) {
 	}
 }
 
+// sqlite refuses to open these when the file is missing. Pre-creating
+// it would hide that: mode=rw would start on an empty database.
+func TestOpenSQLite_DoesNotCreateWhatSQLiteWouldNot(t *testing.T) {
+	for _, param := range []string{"mode=rw", "mode=ro", "immutable=1"} {
+		t.Run(param, func(t *testing.T) {
+			db := filepath.Join(t.TempDir(), "missing.db")
+
+			s, err := OpenSQLite("file:" + db + "?" + param)
+			if err == nil {
+				_ = s.Close()
+				t.Fatal("opened a database that does not exist")
+			}
+			if _, err := os.Stat(db); !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("a file was left behind (stat err = %v)", err)
+			}
+		})
+	}
+}
+
 // Tidying permissions must not be able to stop the scheduler: a file
 // gharp can open but does not own still gets used.
 func TestOpenSQLite_ContinuesWhenChmodFails(t *testing.T) {
@@ -169,6 +188,10 @@ func TestDSNFile(t *testing.T) {
 		// refusal into a silently fresh database.
 		{"file:/data/gharp.db?mode=rw", "/data/gharp.db", false, true},
 		{"file:/data/gharp.db?mode=ro", "/data/gharp.db", false, true},
+		{"file:/data/gharp.db?immutable=1", "/data/gharp.db", false, true},
+		{"file:/data/gharp.db?immutable=TRUE", "/data/gharp.db", false, true},
+		{"file:/data/gharp.db?immutable=0", "/data/gharp.db", true, true},
+		{"file:/data/gharp.db?immutable=off", "/data/gharp.db", true, true},
 
 		{":memory:", "", false, false},
 		{"file::memory:", "", false, false},

@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 )
 
@@ -61,6 +62,9 @@ func dsnFile(dsn string) (path string, create, ok bool) {
 	case "ro", "rw":
 		create = false
 	}
+	if sqliteURIBool(params.Get("immutable")) {
+		create = false
+	}
 
 	// Only "file:" DSNs are URIs to sqlite; a bare path is used as is.
 	if rest, isURI := strings.CutPrefix(path, "file:"); isURI {
@@ -80,4 +84,14 @@ func dsnFile(dsn string) (path string, create, ok bool) {
 		return "", false, false
 	}
 	return path, create, true
+}
+
+// sqliteURIBool reads a URI parameter the way sqlite3_uri_boolean does.
+func sqliteURIBool(v string) bool {
+	switch strings.ToLower(v) {
+	case "on", "yes", "true":
+		return true
+	}
+	n, err := strconv.Atoi(v)
+	return err == nil && n != 0
 }
