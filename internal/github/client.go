@@ -17,11 +17,15 @@ type Client struct {
 	nowFn      func() time.Time
 }
 
+// RequestTimeout bounds every call to GitHub. Handlers that wait on one
+// (the setup callback) need a server write timeout longer than this.
+const RequestTimeout = 30 * time.Second
+
 // NewClient creates a new GitHub client.
 func NewClient(cfg *config.Config) *Client {
 	return &Client{
 		cfg:   cfg,
-		http:  &http.Client{Timeout: 30 * time.Second},
+		http:  &http.Client{Timeout: RequestTimeout},
 		nowFn: time.Now,
 	}
 }
