@@ -14,23 +14,15 @@ import (
 // ExecDocker implements Docker by shelling out to the docker CLI.
 type ExecDocker struct{}
 
-// NewExecDocker creates a new ExecDocker instance.
 func NewExecDocker() *ExecDocker { return &ExecDocker{} }
 
-// Inspect returns whether a container with the given name exists at
-// all (any state). We use `docker inspect --format=` and treat exit
-// code 1 with a "No such object" stderr as the canonical "gone"
-// signal. Any other error is propagated so the caller can stay
-// conservative.
+// Inspect reports whether the named container exists in any state.
 func (ExecDocker) Inspect(ctx context.Context, containerName string) (bool, error) {
 	cmd := exec.CommandContext(ctx, "docker", "inspect", "--type=container", "--format={{.Id}}", containerName)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		// docker inspect exits 1 for missing objects. Distinguish from
-		// a real failure (daemon down, permission denied) by checking
-		// the stderr signature — anything else is propagated so
-		// sweepGhostRunners stays conservative.
+		// Exit code 1 also covers daemon and permission errors.
 		out := stderr.String()
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 &&
@@ -42,18 +34,8 @@ func (ExecDocker) Inspect(ctx context.Context, containerName string) (bool, erro
 	return true, nil
 }
 
-// ListByPrefix asks docker for all containers (any state) whose name
-// matches `prefix*`, returning each name with its CreatedAt timestamp
-// so the orphan sweep can do per-container grace gating. The
-// `--filter name=` accepts a substring match, so we also enforce
-// HasPrefix on the result to avoid false positives like
-// `pre-gharp-foo`.
-//
-// Format: `{{.Names}}|{{.CreatedAt}}`. CreatedAt is docker's "human"
-// time string ("2026-04-23 10:35:53 -0400 EDT"), which time.Parse
-// handles via the layout below. Parse failures yield a zero-value
-// CreatedAt — sweepOrphanContainers treats that as "old enough to
-// remove" so an undatable orphan still gets cleaned up.
+// ListByPrefix checks the exact prefix because Docker's name filter
+// also matches substrings.
 func (ExecDocker) ListByPrefix(ctx context.Context, prefix string) ([]ContainerInfo, error) {
 	cmd := exec.CommandContext(ctx, "docker", "ps", "-a", "--filter", "name="+prefix, "--format", "{{.Names}}|{{.CreatedAt}}")
 	var stdout, stderr bytes.Buffer
@@ -86,10 +68,7 @@ func (ExecDocker) ListByPrefix(ctx context.Context, prefix string) ([]ContainerI
 	return out, nil
 }
 
-// parseDockerCreatedAt parses docker's `{{.CreatedAt}}` format, which
-// is a Go time printed via the default String() formatting:
-// "2026-04-23 10:35:53 -0400 EDT". Some installs include nanoseconds
-// or omit the zone abbreviation, so we try a couple of layouts.
+// Docker timestamps may include fractional seconds or omit the zone name.
 func parseDockerCreatedAt(s string) (time.Time, error) {
 	if s == "" {
 		return time.Time{}, fmt.Errorf("empty createdAt")
@@ -107,9 +86,7 @@ func parseDockerCreatedAt(s string) (time.Time, error) {
 	return time.Time{}, fmt.Errorf("unrecognized createdAt format: %q", s)
 }
 
-// ForceRemove issues `docker rm -f`. A "no such container" outcome
-// means the container died between our list and the remove call —
-// effectively success, so it's swallowed.
+// ForceRemove tolerates containers that exited and disappeared after listing.
 func (ExecDocker) ForceRemove(ctx context.Context, containerName string) error {
 	cmd := exec.CommandContext(ctx, "docker", "rm", "-f", containerName)
 	var stderr bytes.Buffer

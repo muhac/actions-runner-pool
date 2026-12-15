@@ -6,10 +6,7 @@ import (
 	"github.com/muhac/actions-runner-pool/internal/config"
 )
 
-// logAdminAccess says at startup what an empty ADMIN_TOKEN means. gharp
-// has to be reachable from GitHub to receive webhooks, so "no token" is
-// usually "readable from the internet", and nothing else tells the
-// operator that.
+// A public webhook route may expose the read APIs on the same host.
 func logAdminAccess(log *slog.Logger, cfg *config.Config) {
 	if cfg.AdminToken != "" {
 		return

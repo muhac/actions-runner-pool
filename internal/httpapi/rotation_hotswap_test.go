@@ -20,18 +20,7 @@ import (
 	"github.com/muhac/actions-runner-pool/internal/store"
 )
 
-// TestRotation_WebhookSecretHotSwap exercises the no-restart hot-swap
-// property of PATCH /admin/app-config end-to-end through the real
-// router + real sqlite:
-//
-//  1. Send a webhook signed with secret A → 200.
-//  2. PATCH new secret B via the endpoint.
-//  3. Send a webhook signed with B → 200.
-//  4. Replay the original A-signed payload → 401 (signature mismatch).
-//
-// Crucially this exercises the live read path in
-// `handlers/webhook.go:GetAppConfig` — there is no in-memory cache
-// to invalidate, so the rotation is visible to the very next webhook.
+// Use the same router before and after rotation to exercise the live secret lookup.
 func TestRotation_WebhookSecretHotSwap(t *testing.T) {
 	const secretA = "secretA-AAAAAAAAAAAAAAAA" // ≥ 16 chars
 	const secretB = "secretB-BBBBBBBBBBBBBBBB"
@@ -42,9 +31,6 @@ func TestRotation_WebhookSecretHotSwap(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 
-	// Seed app_config with secret A and a real PEM (router PATCH path
-	// won't be exercised for PEM here, but we need a non-empty PEM so
-	// the row passes any future validation).
 	pemStr := freshPEM(t)
 	if err := st.SaveAppConfig(t.Context(), &store.AppConfig{
 		AppID: 1, Slug: "gharp-hotswap-test",
@@ -60,13 +46,11 @@ func TestRotation_WebhookSecretHotSwap(t *testing.T) {
 	}
 	h := NewRouter(cfg, st, nil, nil, nil)
 
-	// Step 1: webhook signed with A passes.
 	body := []byte(`{"zen":"hello"}`)
 	if code := postWebhook(t, h, body, secretA); code != http.StatusOK {
 		t.Fatalf("pre-rotation webhook with secret A: status=%d want 200", code)
 	}
 
-	// Step 2: PATCH new secret B.
 	patchBody := `{"webhook_secret":"` + secretB + `"}`
 	req := httptest.NewRequest(http.MethodPatch, "/admin/app-config", strings.NewReader(patchBody))
 	req.Header.Set("Content-Type", "application/json")
@@ -86,22 +70,14 @@ func TestRotation_WebhookSecretHotSwap(t *testing.T) {
 		t.Fatalf("rotated=%v want [webhook_secret]", resp.Rotated)
 	}
 
-	// Step 3: webhook signed with B passes — the hot-swap took effect
-	// without a restart.
 	if code := postWebhook(t, h, body, secretB); code != http.StatusOK {
 		t.Fatalf("post-rotation webhook with secret B: status=%d want 200", code)
 	}
 
-	// Step 4: replaying the original A-signed payload now fails — proves
-	// the old secret is no longer accepted.
 	if code := postWebhook(t, h, body, secretA); code != http.StatusUnauthorized {
 		t.Fatalf("replay with old secret A: status=%d want 401", code)
 	}
 
-	// Step 5: a malformed signature header (missing the "sha256="
-	// prefix that the webhook handler expects) is also rejected.
-	// This guards the negative side of the post-rotation signature
-	// path: bad headers stay 401 regardless of which secret is live.
 	mac := hmac.New(sha256.New, []byte(secretB))
 	mac.Write(body)
 	rawDigest := hex.EncodeToString(mac.Sum(nil)) // intentionally missing "sha256=" prefix
@@ -116,9 +92,6 @@ func TestRotation_WebhookSecretHotSwap(t *testing.T) {
 	}
 }
 
-// TestRotation_PatchDeniedWhenFlagOff confirms the kill-switch wins
-// over a valid bearer for the rotation endpoint, end-to-end through
-// the router.
 func TestRotation_PatchDeniedWhenFlagOff(t *testing.T) {
 	st, err := store.OpenSQLite("file:" + t.TempDir() + "/denied.db")
 	if err != nil {
@@ -132,7 +105,6 @@ func TestRotation_PatchDeniedWhenFlagOff(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	// AllowAdminEdit: false (default).
 	h := NewRouter(&config.Config{AdminToken: "admintok"}, st, nil, nil, nil)
 
 	req := httptest.NewRequest(http.MethodPatch, "/admin/app-config",
@@ -145,7 +117,6 @@ func TestRotation_PatchDeniedWhenFlagOff(t *testing.T) {
 		t.Fatalf("status=%d want 403", rr.Code)
 	}
 
-	// And the old secret still verifies signatures.
 	if code := postWebhook(t, h, []byte(`{"zen":"hi"}`), "AAAAAAAAAAAAAAAA"); code != http.StatusOK {
 		t.Fatalf("post-denied webhook: status=%d want 200", code)
 	}
@@ -166,12 +137,7 @@ func postWebhook(t *testing.T, h http.Handler, body []byte, secret string) int {
 	return rr.Code
 }
 
-// TestRotation_ConcurrentDifferentFields_NoLostUpdate is the
-// regression test for the lost-update race in the read-modify-write
-// version of the handler. Two concurrent PATCH requests against the
-// real router + real sqlite, each rotating a different field. After
-// both return, both new values must be persisted — neither rotation
-// is allowed to silently undo the other.
+// Concurrent rotations must not restore each other's stale field values.
 func TestRotation_ConcurrentDifferentFields_NoLostUpdate(t *testing.T) {
 	originalSecret := "originalAAAAAAAAAAAAAAAA"
 	originalClient := "client-original"
@@ -206,9 +172,6 @@ func TestRotation_ConcurrentDifferentFields_NoLostUpdate(t *testing.T) {
 		return rr.Code
 	}
 
-	// Two goroutines, each rotating a different field. Launching them
-	// in parallel and waiting on a barrier maximises the window where
-	// both have read the same pre-rotation snapshot.
 	start := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -239,7 +202,6 @@ func TestRotation_ConcurrentDifferentFields_NoLostUpdate(t *testing.T) {
 	if got.ClientSecret != newClient {
 		t.Errorf("ClientSecret = %q, want %q (lost-update on client side)", got.ClientSecret, newClient)
 	}
-	// PEM should be untouched.
 	if string(got.PEM) != pemStr {
 		t.Errorf("PEM changed despite neither request touching it")
 	}

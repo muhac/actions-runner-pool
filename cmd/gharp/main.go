@@ -1,6 +1,4 @@
-// Package main is the entrypoint for the GitHub Actions runner autoscaler.
-// It initializes configuration, storage, GitHub client, scheduler, reconciler,
-// and HTTP API server, then runs them concurrently with graceful shutdown support.
+// Package main runs the GitHub Actions runner pool.
 package main
 
 import (
@@ -62,11 +60,7 @@ func run() error {
 		return err
 	}
 	cfg.SetupStateKey = setupStateKey
-	// Effective prefix scopes both scheduler-minted container names and
-	// reconciler sweeps. Two gharps sharing a docker daemon each pick a
-	// distinct instance id from their own store, so neither's sweep
-	// matches the other's containers — even when both use the default
-	// RUNNER_NAME_PREFIX.
+	// Scope launches and cleanup to this instance on shared Docker hosts.
 	cfg.ContainerNamePrefix = cfg.RunnerNamePrefix + cfg.InstanceID + "-"
 	log.Info("instance id resolved",
 		"instance_id", cfg.InstanceID,
@@ -144,10 +138,7 @@ func run() error {
 		return err
 	}
 	if signalCtx.Err() != nil {
-		// Bound the final wait: drainCancel above already signalled the
-		// scheduler, but if a dispatch goroutine is wedged on a syscall
-		// or unbounded I/O that doesn't observe ctx, we don't want main
-		// to hang forever. Give it the same drain budget then give up.
+		// Bound the wait even if a dispatch is stuck in I/O that ignores cancellation.
 		done := make(chan struct{})
 		go func() {
 			schedulerWG.Wait()

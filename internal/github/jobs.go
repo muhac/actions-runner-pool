@@ -11,35 +11,16 @@ import (
 
 // WorkflowJobStatus represents the current status of a workflow job from GitHub's API.
 type WorkflowJobStatus struct {
-	// Status is one of "queued", "in_progress", "completed".
-	Status string
-	// Conclusion is non-empty only when Status == "completed":
-	// "success", "failure", "cancelled", "skipped", "timed_out", ...
+	Status     string
 	Conclusion string
-	// NotFound is true when GitHub returned 404 (job deleted or
-	// inaccessible). When true, Status and Conclusion are empty —
-	// callers should treat this as terminal.
+	// NotFound covers deleted and inaccessible jobs (404).
 	NotFound bool
-	// AuthFailed is true when GitHub returned 401/403. Distinct from
-	// NotFound because the most common cause is "the App was just
-	// uninstalled and the installation token is no longer valid" —
-	// callers handling 404 confirmation should treat this as a
-	// confirmation that the job is no longer reachable, not as a
-	// transient error to retry past. Rate-limited 403/429 responses
-	// are excluded: those surface as plain errors (transient), since
-	// treating them as terminal would let a quota blip cancel jobs
-	// that are really running.
+	// AuthFailed indicates a 401 or 403 after checking for rate limits.
 	AuthFailed bool
 }
 
-// WorkflowJob fetches the current status of a workflow job from
-// GitHub. Used by the scheduler immediately before launching a
-// container as a final correctness check against stale or dropped
-// webhook events.
-//
-// 404 is returned as NotFound=true rather than an error: it's a
-// well-defined terminal state (the job no longer exists), and the
-// caller's policy is to mark the job cancelled and abort.
+// WorkflowJob reports missing jobs and authorization failures separately
+// so dispatch and reconciliation can apply their own cancellation rules.
 func (c *Client) WorkflowJob(ctx context.Context, installationToken, repoFullName string, jobID int64) (*WorkflowJobStatus, error) {
 	owner, repo, err := splitRepoFullName(repoFullName)
 	if err != nil {
@@ -87,11 +68,6 @@ func (c *Client) WorkflowJob(ctx context.Context, installationToken, repoFullNam
 	return &WorkflowJobStatus{Status: body.Status, Conclusion: body.Conclusion}, nil
 }
 
-// isRateLimited reports whether a non-2xx response is a GitHub rate
-// limit rather than a real auth/permission failure. Primary limit:
-// 403/429 with x-ratelimit-remaining exhausted. Secondary (abuse)
-// limit: 403/429 with a Retry-After hint.
-// https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api
 func isRateLimited(resp *http.Response) bool {
 	if resp.StatusCode != http.StatusForbidden && resp.StatusCode != http.StatusTooManyRequests {
 		return false

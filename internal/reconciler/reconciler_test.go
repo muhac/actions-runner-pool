@@ -30,12 +30,10 @@ type fakeStore struct {
 	updErr        error
 	appCfg        *store.AppConfig
 	installations map[string]*store.Installation
-	// jobs + jobMarks back the stale-in_progress sweep tests. Tests
-	// that don't exercise that sweep can leave both nil.
-	jobs        []*store.Job
-	listJobsErr error
-	jobMarks    []jobMark
-	markErr     error
+	jobs          []*store.Job
+	listJobsErr   error
+	jobMarks      []jobMark
+	markErr       error
 }
 
 type jobMark struct {
@@ -75,8 +73,6 @@ func (f *fakeStore) UpdateRunnerStatus(ctx context.Context, container, status st
 		return f.updErr
 	}
 	f.updates = append(f.updates, update{container, status})
-	// Reflect transition in rows so subsequent ListActiveRunners doesn't
-	// keep returning a finished row (mirrors real store behavior).
 	if status == "finished" {
 		filtered := f.rows[:0]
 		for _, r := range f.rows {
@@ -89,10 +85,6 @@ func (f *fakeStore) UpdateRunnerStatus(ctx context.Context, container, status st
 	return nil
 }
 
-// GetAppConfig + InstallationForRepo: only the GitHub-side sweep
-// touches these. The fake returns nil to make any accidental call
-// surface as a clean "no app config / no installation" log line in
-// tests that don't intentionally exercise the GitHub sweep.
 func (f *fakeStore) GetAppConfig(ctx context.Context) (*store.AppConfig, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -136,9 +128,6 @@ func (f *fakeStore) MarkJobCompleted(ctx context.Context, jobID int64, conclusio
 	return false, nil
 }
 
-// ListAllInstallationRepos: tests opt in by setting f.installations
-// (the same map InstallationForRepo reads). Iteration order matters
-// for some assertions, so sort by repo name.
 func (f *fakeStore) ListAllInstallationRepos(ctx context.Context) ([]store.RepoInstallation, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -208,8 +197,6 @@ func newRecon(st Store, dk Docker) *Reconciler {
 	return r
 }
 
-// (1) DB row exists, container gone → mark finished. The "cap deadlock"
-// fix path: this is exactly what unblocks the queue.
 func TestReconcile_GhostRunner_MarksFinished(t *testing.T) {
 	st := &fakeStore{rows: []*store.Runner{
 		{ContainerName: "gharp-1-aaaa", RunnerName: "gharp-1-aaaa", Status: "idle", StartedAt: time.Unix(1_699_990_000, 0)},
@@ -222,10 +209,8 @@ func TestReconcile_GhostRunner_MarksFinished(t *testing.T) {
 	}
 }
 
-// (1b) Container still exists → row left alone.
 func TestReconcile_LiveRunner_NoChange(t *testing.T) {
 	st := &fakeStore{rows: []*store.Runner{
-		// 60s before nowFn — well under the 1h test maxLifetime.
 		{ContainerName: "gharp-2-bbbb", Status: "busy", StartedAt: time.Unix(1_700_000_000-60, 0)},
 	}}
 	dk := &fakeDocker{exists: map[string]bool{"gharp-2-bbbb": true}}
@@ -236,8 +221,6 @@ func TestReconcile_LiveRunner_NoChange(t *testing.T) {
 	}
 }
 
-// (1c) Inspect error → conservative no-op. Don't mark live runners
-// finished just because the docker socket hiccuped.
 func TestReconcile_InspectError_DoesNotMarkFinished(t *testing.T) {
 	st := &fakeStore{rows: []*store.Runner{
 		{ContainerName: "gharp-3-cccc", Status: "idle", StartedAt: time.Unix(1_699_990_000, 0)},
@@ -250,13 +233,8 @@ func TestReconcile_InspectError_DoesNotMarkFinished(t *testing.T) {
 	}
 }
 
-// (4) Lifetime timeout: container is alive but the row's StartedAt
-// is past maxLifetime → docker rm -f + mark finished. Defends against
-// EPHEMERAL runners that registered but never claimed a job.
 func TestReconcile_LifetimeTimeout_ForceRemovesAndMarksFinished(t *testing.T) {
 	st := &fakeStore{rows: []*store.Runner{
-		// StartedAt 2h before now. With newRecon's 1h maxLifetime,
-		// this row is past the cap.
 		{ContainerName: "gharp-stuck-aaaa", Status: "starting", StartedAt: time.Unix(1_700_000_000-7200, 0)},
 	}}
 	dk := &fakeDocker{exists: map[string]bool{"gharp-stuck-aaaa": true}}
@@ -270,10 +248,8 @@ func TestReconcile_LifetimeTimeout_ForceRemovesAndMarksFinished(t *testing.T) {
 	}
 }
 
-// (4b) Within lifetime: container alive, row young → no action.
 func TestReconcile_WithinLifetime_NoAction(t *testing.T) {
 	st := &fakeStore{rows: []*store.Runner{
-		// 5 minutes old. Well under 1h.
 		{ContainerName: "gharp-young-bbbb", Status: "busy", StartedAt: time.Unix(1_700_000_000-300, 0)},
 	}}
 	dk := &fakeDocker{exists: map[string]bool{"gharp-young-bbbb": true}}
@@ -287,9 +263,7 @@ func TestReconcile_WithinLifetime_NoAction(t *testing.T) {
 	}
 }
 
-// (4c) ForceRemove failure path: must NOT mark the row finished while
-// the container could still be running, otherwise the cap slot would
-// free up and a stuck container could double-claim jobs.
+// A failed removal must keep the capacity slot occupied.
 func TestReconcile_LifetimeTimeout_ForceRemoveFailure_KeepsRow(t *testing.T) {
 	st := &fakeStore{rows: []*store.Runner{
 		{ContainerName: "gharp-rmerr-cccc", Status: "starting", StartedAt: time.Unix(1_700_000_000-7200, 0)},
@@ -305,12 +279,10 @@ func TestReconcile_LifetimeTimeout_ForceRemoveFailure_KeepsRow(t *testing.T) {
 	}
 }
 
-// (3) Container running, no row → orphan, force removed (when old enough).
 func TestReconcile_OrphanContainer_ForceRemoved(t *testing.T) {
 	st := &fakeStore{} // no active runners
 	dk := &fakeDocker{
-		exists: map[string]bool{},
-		// CreatedAt 10 minutes before now → past the 5m grace.
+		exists:     map[string]bool{},
 		prefixList: []ContainerInfo{{Name: "gharp-99-zzzz", CreatedAt: time.Unix(1_700_000_000-600, 0)}},
 	}
 	r := newRecon(st, dk)
@@ -320,19 +292,8 @@ func TestReconcile_OrphanContainer_ForceRemoved(t *testing.T) {
 	}
 }
 
-// (3a-bis) Multi-instance isolation: instance A's reconciler must
-// not touch containers belonging to instance B, even when both
-// deployments share the same operator-set RUNNER_NAME_PREFIX. The
-// instance id embedded in the effective prefix is what keeps them
-// from clobbering each other on a shared docker daemon.
-//
-// Note on fidelity: the real ExecDocker.ListByPrefix filters via
-// `docker ps --filter name=<prefix>` and would never return instance
-// B's container to instance A's sweep in the first place. The
-// fakeDocker here ignores the prefix arg and returns whatever's in
-// prefixList, so this test specifically exercises the reconciler's
-// belt-and-suspenders HasPrefix check at sweepOrphanContainers — the
-// last line of defense if the docker filter ever misbehaves.
+// The fake returns names from both instances to exercise the reconciler's
+// prefix check independently of Docker's filtering.
 func TestReconcile_OrphanSweep_IgnoresOtherInstancePrefix(t *testing.T) {
 	st := &fakeStore{}
 	dk := &fakeDocker{
@@ -352,13 +313,10 @@ func TestReconcile_OrphanSweep_IgnoresOtherInstancePrefix(t *testing.T) {
 	}
 }
 
-// (3b) Per-container grace: a young orphan is deferred regardless of
-// what other rows look like.
 func TestReconcile_OrphanGrace_DefersYoungContainer(t *testing.T) {
 	st := &fakeStore{}
 	dk := &fakeDocker{
-		exists: map[string]bool{},
-		// CreatedAt 10s before now → inside the 5m grace.
+		exists:     map[string]bool{},
 		prefixList: []ContainerInfo{{Name: "gharp-11-eeee", CreatedAt: time.Unix(1_700_000_000-10, 0)}},
 	}
 	r := newRecon(st, dk)
@@ -368,14 +326,9 @@ func TestReconcile_OrphanGrace_DefersYoungContainer(t *testing.T) {
 	}
 }
 
-// (3c) Activity-host case: a steady stream of young active rows must
-// NOT defer cleanup of an actually-old orphan. Earlier implementations
-// gated the entire sweep on "any active row younger than grace" and
-// would leak orphans indefinitely under continuous load.
+// A new dispatch must not extend the grace period of older containers.
 func TestReconcile_OrphanGrace_PerContainer_NotPerHost(t *testing.T) {
 	st := &fakeStore{rows: []*store.Runner{
-		// New dispatch landed 10s ago — would have blocked the old
-		// host-wide-grace logic.
 		{ContainerName: "gharp-fresh-aaaa", Status: "starting", StartedAt: time.Unix(1_700_000_000-10, 0)},
 	}}
 	dk := &fakeDocker{
@@ -392,8 +345,6 @@ func TestReconcile_OrphanGrace_PerContainer_NotPerHost(t *testing.T) {
 	}
 }
 
-// (3d) CreatedAt zero (parse failure upstream) is treated as old —
-// better to over-clean an undatable orphan than to leak it.
 func TestReconcile_OrphanGrace_ZeroCreatedAtRemoved(t *testing.T) {
 	st := &fakeStore{}
 	dk := &fakeDocker{
@@ -407,7 +358,6 @@ func TestReconcile_OrphanGrace_ZeroCreatedAtRemoved(t *testing.T) {
 	}
 }
 
-// Run loop wiring: ctx cancel returns ctx.Err and stops ticking.
 func TestRun_ContextCancel(t *testing.T) {
 	st := &fakeStore{}
 	dk := &fakeDocker{}
@@ -487,8 +437,6 @@ func TestRun_GitHubSweepDoesNotBlockDockerLoop(t *testing.T) {
 	}
 }
 
-// --- GitHub-side ghost sweep --------------------------------------
-
 type fakeGH struct {
 	mu             sync.Mutex
 	runnersByRepo  map[string][]github.RepoRunner
@@ -502,12 +450,9 @@ type fakeGH struct {
 	instTokenCalls int
 	listCalls      int
 	deleteCalls    int
-	// jobsByID + jobErr + jobCalls back the WorkflowJob fake used by
-	// the stale-in_progress sweep tests. Tests not exercising that
-	// sweep can leave them nil/zero.
-	jobsByID map[int64]*github.WorkflowJobStatus
-	jobErr   error
-	jobCalls int
+	jobsByID       map[int64]*github.WorkflowJobStatus
+	jobErr         error
+	jobCalls       int
 }
 
 type deletedRunner struct {
@@ -574,12 +519,6 @@ func (g *fakeGH) WorkflowJob(_ context.Context, _ string, _ string, jobID int64)
 	return &github.WorkflowJobStatus{Status: "in_progress"}, nil
 }
 
-// (4) GitHub has runners that we no longer have rows for -> DELETE.
-// Runner #1 is ours (matches an active row by name) -> preserved.
-// Runner #2 is in our prefix namespace but not in the table -> DELETE.
-// Runner #3 has the wrong prefix entirely -> preserved (not ours).
-// Runner #4 is busy -> preserved (don't interrupt someone's job even
-// if we can't account for it).
 func TestReconcile_GitHubGhostSweep_DeletesUnknownRunners(t *testing.T) {
 	st := &fakeStore{
 		rows: []*store.Runner{
@@ -609,9 +548,6 @@ func TestReconcile_GitHubGhostSweep_DeletesUnknownRunners(t *testing.T) {
 	}
 }
 
-// No installed repos at all (no app, no installations) -> no work,
-// no token mint. The sweep short-circuits cheaply when there's
-// literally nothing to inspect.
 func TestReconcile_GitHubGhostSweep_NoInstalledRepos_NoOp(t *testing.T) {
 	st := &fakeStore{appCfg: &store.AppConfig{AppID: 1, PEM: []byte("pem")}}
 	dk := &fakeDocker{}
@@ -624,13 +560,9 @@ func TestReconcile_GitHubGhostSweep_NoInstalledRepos_NoOp(t *testing.T) {
 	}
 }
 
-// Repo has zero active rows but is in installation_repos -> the sweep
-// must still query GitHub for that repo and clear any prefixed ghost
-// runners. This is the "deployment goes idle, then GitHub-side
-// ghosts pile up" failure mode.
+// An idle repository can still have stale registrations on GitHub.
 func TestReconcile_GitHubGhostSweep_IdleRepoWithGhost_Cleared(t *testing.T) {
 	st := &fakeStore{
-		// No active rows.
 		rows:          nil,
 		appCfg:        &store.AppConfig{AppID: 1, PEM: []byte("pem")},
 		installations: map[string]*store.Installation{"alice/repo": {ID: 99}},
@@ -676,9 +608,6 @@ func TestReconcile_GitHubGhostSweep_RechecksActiveRunnerBeforeDelete(t *testing.
 	}
 }
 
-// Multiple repos under one installation share a single install
-// token: 2 repos -> 1 InstallationToken call, 2 ListRepoRunners
-// calls. Matters because tokens cost rate limit at /app/.../tokens.
 func TestReconcile_GitHubGhostSweep_TokenCachedPerInstallation(t *testing.T) {
 	st := &fakeStore{
 		rows: []*store.Runner{
@@ -707,8 +636,6 @@ func TestReconcile_GitHubGhostSweep_TokenCachedPerInstallation(t *testing.T) {
 	}
 }
 
-// nil GitHubClient disables the sweep entirely; constructing with
-// nil + calling Reconcile + Run must not panic.
 func TestReconcile_GitHubGhostSweep_NilGH_Disabled(t *testing.T) {
 	st := &fakeStore{}
 	dk := &fakeDocker{}
@@ -716,12 +643,6 @@ func TestReconcile_GitHubGhostSweep_NilGH_Disabled(t *testing.T) {
 	r.sweepGitHubGhostRunners(context.Background()) // no panic
 }
 
-// --- Stale in_progress sweep --------------------------------------
-
-// staleInProgressNow + staleInProgressLifetime are the standard
-// fixture for these tests: lifetime 1h, "now" anchored at a stable
-// epoch, and the helper jobUpdated(d) returning a job whose
-// updated_at is `d` ago.
 const (
 	staleInProgressNowEpoch  = int64(1_700_000_000)
 	staleInProgressLifetime  = 1 * time.Hour
@@ -746,9 +667,6 @@ func staleJob(id int64, repo string, ageBeforeNow time.Duration) *store.Job {
 	}
 }
 
-// Stale in_progress + GitHub says completed → MarkJobCompleted with
-// the GH-side conclusion. The core happy path: webhook completion
-// was lost, the sweep restores ground truth.
 func TestStaleInProgressSweep_CompletedOnGitHub_MarksRow(t *testing.T) {
 	st := &fakeStore{
 		appCfg:        &store.AppConfig{AppID: 1, PEM: []byte("pem")},
@@ -768,8 +686,6 @@ func TestStaleInProgressSweep_CompletedOnGitHub_MarksRow(t *testing.T) {
 	}
 }
 
-// Stale in_progress + GitHub still says in_progress → no write.
-// Webhook isn't lost, the job is genuinely still running.
 func TestStaleInProgressSweep_StillRunningOnGitHub_NoOp(t *testing.T) {
 	st := &fakeStore{
 		appCfg:        &store.AppConfig{AppID: 1, PEM: []byte("pem")},
@@ -786,11 +702,7 @@ func TestStaleInProgressSweep_StillRunningOnGitHub_NoOp(t *testing.T) {
 	}
 }
 
-// AuthFailed (401/403) means the App was almost certainly
-// uninstalled. The webhook for completion can no longer arrive
-// either; leaving the row in_progress would burn a WorkflowJob call
-// every sweep cycle forever. Treat as terminal/cancelled, same
-// policy as NotFound.
+// Access failures are terminal here. The client reports rate limits separately.
 func TestStaleInProgressSweep_AuthFailed_MarksCancelled(t *testing.T) {
 	st := &fakeStore{
 		appCfg:        &store.AppConfig{AppID: 1, PEM: []byte("pem")},
@@ -807,8 +719,6 @@ func TestStaleInProgressSweep_AuthFailed_MarksCancelled(t *testing.T) {
 	}
 }
 
-// 404 from GitHub → mark cancelled (mirrors dispatch's NotFound
-// policy).
 func TestStaleInProgressSweep_NotFound_MarksCancelled(t *testing.T) {
 	st := &fakeStore{
 		appCfg:        &store.AppConfig{AppID: 1, PEM: []byte("pem")},
@@ -825,9 +735,6 @@ func TestStaleInProgressSweep_NotFound_MarksCancelled(t *testing.T) {
 	}
 }
 
-// Fresh in_progress (within maxLifetime) → no GH call. This is the
-// hot path: in steady state every in_progress row is fresh and the
-// sweep must short-circuit before burning install-token quota.
 func TestStaleInProgressSweep_FreshRow_NoGitHubCall(t *testing.T) {
 	st := &fakeStore{
 		appCfg:        &store.AppConfig{AppID: 1, PEM: []byte("pem")},
@@ -845,8 +752,6 @@ func TestStaleInProgressSweep_FreshRow_NoGitHubCall(t *testing.T) {
 	}
 }
 
-// nil gh disables the sweep entirely (parity with the
-// ghost-runner sweep).
 func TestStaleInProgressSweep_NilGH_Disabled(t *testing.T) {
 	st := &fakeStore{
 		jobs: []*store.Job{staleJob(1, staleInProgressTestRepo, 2*time.Hour)},
@@ -859,8 +764,6 @@ func TestStaleInProgressSweep_NilGH_Disabled(t *testing.T) {
 	}
 }
 
-// maxLifetime == 0 disables the sweep (paranoia config; same
-// rationale as the runner-side lifetime gate at reconciler.go:296).
 func TestStaleInProgressSweep_ZeroLifetime_Disabled(t *testing.T) {
 	st := &fakeStore{
 		appCfg:        &store.AppConfig{AppID: 1, PEM: []byte("pem")},
@@ -878,9 +781,6 @@ func TestStaleInProgressSweep_ZeroLifetime_Disabled(t *testing.T) {
 	}
 }
 
-// Multiple stale rows under one installation share a single install
-// token. Mirrors the existing TokenCachedPerInstallation test for
-// the ghost-runner sweep — same quota concern.
 func TestStaleInProgressSweep_TokenCachedPerInstallation(t *testing.T) {
 	st := &fakeStore{
 		appCfg: &store.AppConfig{AppID: 1, PEM: []byte("pem")},
@@ -910,10 +810,7 @@ func TestStaleInProgressSweep_TokenCachedPerInstallation(t *testing.T) {
 	}
 }
 
-// A failed InstallationToken mint must not be retried for every
-// other stale job in the same installation. With N jobs in one
-// installation and a flaky token endpoint, this would otherwise
-// cost N mint attempts per sweep.
+// A single outage should cost at most one mint attempt per installation per sweep.
 func TestStaleInProgressSweep_TokenMintFailure_NotRetriedPerJob(t *testing.T) {
 	st := &fakeStore{
 		appCfg: &store.AppConfig{AppID: 1, PEM: []byte("pem")},
@@ -941,11 +838,6 @@ func TestStaleInProgressSweep_TokenMintFailure_NotRetriedPerJob(t *testing.T) {
 	}
 }
 
-// Stale row whose repo isn't in the installations map is left alone
-// (this happens after an installation is removed but the row hasn't
-// been swept by the cancel-pending-jobs path yet — webhook for the
-// cancellation could have been the one that got lost). We don't try
-// to mint a token without an installation; we log and skip.
 func TestStaleInProgressSweep_RepoWithoutInstallation_Skipped(t *testing.T) {
 	st := &fakeStore{
 		appCfg:        &store.AppConfig{AppID: 1, PEM: []byte("pem")},
@@ -978,14 +870,9 @@ func TestReconcile_GhostRunner_CleansWorkdir(t *testing.T) {
 	}
 }
 
-// Legacy-name workdir cleanup: a runner row inserted by a pre-instance-id
-// binary has a container name lacking the instance segment. The current
-// containerNamePrefix is the compound form ("gharp-<instance>-"), so a
-// strict HasPrefix check on that prefix would skip cleanup and leak the
-// workdir. cleanupRunnerWorkdir scopes by the user prefix instead.
+// Older deployments created workdirs without the instance ID.
 func TestReconcile_GhostRunner_CleansLegacyWorkdir(t *testing.T) {
 	root := t.TempDir()
-	// Name shape predates the instance-id segment — only "gharp-" + jobID.
 	container := "gharp-1-legacy"
 	if err := os.MkdirAll(filepath.Join(root, container, "_work"), 0o755); err != nil {
 		t.Fatalf("mkdir workdir: %v", err)
@@ -994,7 +881,6 @@ func TestReconcile_GhostRunner_CleansLegacyWorkdir(t *testing.T) {
 		ContainerName: container, RunnerName: container, Status: "idle", StartedAt: time.Unix(1_699_990_000, 0),
 	}}}
 	dk := &fakeDocker{exists: map[string]bool{}}
-	// containerNamePrefix is the compound form; userPrefix is the bare prefix.
 	r := New(st, dk, nil, quietLog(), 1*time.Hour, "gharp-instX-", "gharp-", root, nil, 0)
 	r.nowFn = func() time.Time { return time.Unix(1_700_000_000, 0) }
 	r.Reconcile(context.Background())
@@ -1054,20 +940,17 @@ func TestSweepOrphanWorkdirs_RemovesOnlyStaleUnclaimedDirs(t *testing.T) {
 func TestRunMaintenanceCommand_Success(t *testing.T) {
 	r := New(&fakeStore{}, &fakeDocker{exists: map[string]bool{}}, nil, quietLog(),
 		1*time.Hour, "gharp-", "", "", []string{"true"}, time.Minute)
-	// should not panic or return error
 	r.runMaintenanceCommand(context.Background())
 }
 
 func TestRunMaintenanceCommand_Failure_NocrashService(t *testing.T) {
 	r := New(&fakeStore{}, &fakeDocker{exists: map[string]bool{}}, nil, quietLog(),
 		1*time.Hour, "gharp-", "", "", []string{"false"}, time.Minute)
-	// non-zero exit must not panic
 	r.runMaintenanceCommand(context.Background())
 }
 
 func TestRunMaintenanceCommand_Disabled_WhenNoCmd(t *testing.T) {
 	r := New(&fakeStore{}, &fakeDocker{exists: map[string]bool{}}, nil, quietLog(),
 		1*time.Hour, "gharp-", "", "", nil, time.Minute)
-	// maintenanceCmd empty: goroutine never starts, method should be safe to call directly too
 	r.runMaintenanceCommand(context.Background()) // should not panic (but it's a no-op when cmd is nil)
 }

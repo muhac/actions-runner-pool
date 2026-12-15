@@ -41,11 +41,7 @@ func TestDashboard_RendersPageShell(t *testing.T) {
 	}
 }
 
-// When ALLOW_ADMIN_EDIT is false (the default), the dashboard must
-// render the read-only banner AND render each rotate form's submit
-// button with the disabled attribute. The server-side disabled state
-// is what protects an operator from filling in a form and submitting
-// it only to learn at the network layer that writes are off.
+// Render the disabled state before the operator enters a secret.
 func TestDashboard_ReadonlyBannerWhenFlagOff(t *testing.T) {
 	h := &DashboardHandler{Cfg: &config.Config{AllowAdminEdit: false}}
 
@@ -60,20 +56,15 @@ func TestDashboard_ReadonlyBannerWhenFlagOff(t *testing.T) {
 	if !strings.Contains(body, `ALLOW_ADMIN_EDIT=true`) {
 		t.Fatal("banner should mention ALLOW_ADMIN_EDIT=true")
 	}
-	// The three rotate buttons should be rendered disabled.
 	if strings.Count(body, `type="submit" disabled`) < 3 {
 		t.Fatalf("expected 3 disabled rotate buttons, got body=%q", body[strings.Index(body, "Rotate credentials"):min(len(body), strings.Index(body, "Rotate credentials")+2000)])
 	}
 	if !strings.Contains(body, `const allowAdminEdit = false`) {
 		t.Fatal("JS allowAdminEdit flag should be false")
 	}
-	// Actions column is suppressed entirely when writes are disabled —
-	// the <th>Actions</th> header should not appear, and renderJobs
-	// will skip the corresponding cell so column counts stay aligned.
 	if strings.Contains(body, "<th>Actions</th>") {
 		t.Fatal("Actions column header should be hidden when writes are disabled")
 	}
-	// And the Admin button picks up the read-only hint attribute.
 	if !strings.Contains(body, `data-readonly="true"`) {
 		t.Fatal("Admin button should be tagged read-only when writes are disabled")
 	}

@@ -17,8 +17,6 @@ import (
 	"github.com/muhac/actions-runner-pool/internal/store"
 )
 
-// jobEnqueuer is the subset of *scheduler.Scheduler the webhook needs;
-// extracted as an interface so tests can pass a spy.
 type jobEnqueuer interface {
 	Enqueue(jobID int64)
 }
@@ -31,14 +29,10 @@ type WebhookHandler struct {
 	Log       *slog.Logger
 }
 
-// maxWebhookBodyBytes caps how much we'll read from a webhook request before
-// authentication. GitHub's largest documented payload is well under 1MB; this
-// is generous-but-bounded so an unauthenticated caller can't OOM us.
+// Bound memory use before signature verification.
 const maxWebhookBodyBytes = 1 << 20 // 1 MiB
 
-// Post processes incoming GitHub webhook events (workflow_job, installation events).
-// Returns: 200 on success, 401 on bad signature, 400/413 on bad request,
-// 5xx only on store failures (enables GitHub retry). Side effect errors are logged only.
+// Post authenticates the raw body before decoding GitHub events.
 func (h *WebhookHandler) Post(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxWebhookBodyBytes)
 	body, err := io.ReadAll(r.Body)
@@ -78,16 +72,12 @@ func (h *WebhookHandler) Post(w http.ResponseWriter, r *http.Request) {
 	case "workflow_job":
 		h.handleWorkflowJob(w, r, body)
 	default:
-		// Quietly accept events we did not subscribe to (defensive).
 		w.WriteHeader(http.StatusOK)
 	}
 }
 
-// ---------------- HMAC ----------------
-
 func verifySignature(secret string, body []byte, header string) bool {
-	// An empty secret would happily verify a forged HMAC. Treat it as a
-	// fatal misconfiguration — no webhook is "anyone can post".
+	// An empty HMAC key would let anyone sign a delivery.
 	if secret == "" {
 		return false
 	}
@@ -99,8 +89,6 @@ func verifySignature(secret string, body []byte, header string) bool {
 	expected := "sha256=" + hex.EncodeToString(mac.Sum(nil))
 	return hmac.Equal([]byte(header), []byte(expected))
 }
-
-// ---------------- installation ----------------
 
 type installationEvent struct {
 	Action       string `json:"action"`
@@ -140,20 +128,9 @@ func (h *WebhookHandler) handleInstallation(w http.ResponseWriter, r *http.Reque
 			}
 		}
 	case "deleted":
-		// The App was uninstalled. Order matters: drop the
-		// repo→installation mapping FIRST, then cancel pending jobs.
-		// A `workflow_job: queued` webhook racing this handler
-		// otherwise inserts a new pending row between our cancel
-		// query and the mapping removal — landing in a state where
-		// dispatch would still see the old mapping. With the order
-		// reversed, any racing insert lands AFTER the mapping is
-		// gone, so dispatch's "no installation -> cancel" fallback
-		// catches it.
-		//
-		// On store failure we MUST return 5xx so GitHub redelivers:
-		// silently 200ing leaves the repo→installation mapping in
-		// place, and dispatch will then keep trying to mint tokens
-		// against an installation that no longer exists.
+		// Drop the mapping before cancelling jobs so dispatch sees the removal
+		// even for jobs missed by the cancellation query. Report failures so
+		// operators can identify and redeliver incomplete removals.
 		var failed bool
 		for _, repo := range ev.Repositories {
 			if err := h.Store.RemoveRepoInstallation(r.Context(), repo.FullName); err != nil {
@@ -182,8 +159,6 @@ func (h *WebhookHandler) handleInstallation(w http.ResponseWriter, r *http.Reque
 	w.WriteHeader(http.StatusOK)
 }
 
-// ---------------- installation_repositories ----------------
-
 type installationRepositoriesEvent struct {
 	Action       string `json:"action"` // added | removed
 	Installation struct {
@@ -208,17 +183,9 @@ func (h *WebhookHandler) handleInstallationRepositories(w http.ResponseWriter, r
 			h.logError("upsert repo->installation", err)
 		}
 	}
-	// Same rationale as the installation:deleted path — a store
-	// failure here must surface as 5xx so GitHub redelivers, otherwise
-	// dispatch keeps minting tokens for a repo that's no longer in the
-	// installation.
 	var removeFailed bool
 	for _, repo := range ev.RepositoriesRemoved {
-		// Remove BEFORE cancel so a racing queued webhook lands after
-		// the mapping is gone and falls into dispatch's
-		// "no installation -> cancel" fallback. The reverse order
-		// would let the racing insert slip through cancel and then
-		// require dispatch to clean it up later.
+		// Keep the same removal order as installation deletion.
 		if err := h.Store.RemoveRepoInstallation(r.Context(), repo.FullName); err != nil {
 			h.logError("remove repo->installation", err)
 			removeFailed = true
@@ -240,8 +207,6 @@ func (h *WebhookHandler) handleInstallationRepositories(w http.ResponseWriter, r
 	}
 	w.WriteHeader(http.StatusOK)
 }
-
-// ---------------- workflow_job ----------------
 
 func (h *WebhookHandler) handleWorkflowJob(w http.ResponseWriter, r *http.Request, body []byte) {
 	var ev scheduler.WorkflowJobEvent
@@ -269,8 +234,7 @@ func (h *WebhookHandler) handleWorkflowJob(w http.ResponseWriter, r *http.Reques
 			return
 		}
 
-		// Lazy-write the repo->installation mapping in case we missed
-		// the installation event (resilience).
+		// Refresh the mapping if the installation event missed this repository.
 		if ev.Installation.ID != 0 && ev.Repository.FullName != "" {
 			if err := h.Store.UpsertRepoInstallation(r.Context(), ev.Repository.FullName, ev.Installation.ID); err != nil {
 				h.logError("lazy upsert repo->installation", err)
@@ -302,12 +266,7 @@ func (h *WebhookHandler) handleWorkflowJob(w http.ResponseWriter, r *http.Reques
 		w.WriteHeader(http.StatusOK)
 
 	case "in_progress":
-		// Empty runner_name on an in_progress event means GitHub fired
-		// the transition before binding a real runner — observed in
-		// dispatch-race situations (we launched a runner but a different
-		// runner won the assignment, leaving this row with no real
-		// owner). Skipping preserves the 'pending'/'dispatched' status
-		// so the scheduler's replay can still rescue the job.
+		// Without a runner binding the job must remain eligible for replay.
 		if ev.WorkflowJob.RunnerName == "" {
 			if h.Log != nil {
 				h.Log.Warn("webhook: in_progress with empty runner_name, skipping", "job_id", ev.WorkflowJob.ID)
@@ -319,9 +278,7 @@ func (h *WebhookHandler) handleWorkflowJob(w http.ResponseWriter, r *http.Reques
 		if err != nil {
 			h.logError("mark job in_progress", err)
 		}
-		// Only flip the runner to busy if the job row actually advanced.
-		// A late in_progress arriving after completed leaves the job
-		// untouched; we must not resurrect a finished runner.
+		// A late event must not mark a finished runner busy again.
 		if advanced {
 			if err := h.Store.UpdateRunnerStatusByName(r.Context(), ev.WorkflowJob.RunnerName, "busy"); err != nil {
 				h.logError("update runner status busy", err)
@@ -370,25 +327,8 @@ func repoIsPublic(repo scheduler.Repository) bool {
 	return !repo.Private
 }
 
-// labelsMatch returns true if every job runs-on label can be satisfied
-// by this pool — i.e. job.runs_on ⊆ configured plus any allowed dynamic
-// label prefixes (with the implicit "self-hosted" label always considered
-// satisfied because GitHub assigns it to every self-hosted runner).
-//
-// `configured` and `dynamicPrefixes` are precomputed (lower-cased + trimmed)
-// at config load — webhook is a hot path and we can't afford to reallocate +
-// restring per request. In normal startup `config.parseLabels` defaults
-// RunnerLabels to ["self-hosted"], so `configured` is never actually empty in
-// production. The empty-set = "serve everything" fallback below is for direct
-// callers / tests.
-//
-// GitHub's runs-on semantics are cumulative: a runner is only eligible
-// for a job if it has ALL of the job's labels (per the
-// "using-self-hosted-runners-in-a-workflow" docs). The previous
-// any-overlap check accepted jobs we couldn't fulfill — e.g. a job
-// requiring [self-hosted, gpu] on a pool that only advertises
-// [self-hosted] would launch a runner GitHub would never bind, leaving
-// a ghost.
+// labelsMatch requires every label unless the configured set is empty.
+// self-hosted is implicit. Dynamic prefixes admit per-job routing labels.
 func labelsMatch(runsOn []string, configured map[string]struct{}, dynamicPrefixes []string) bool {
 	if len(configured) == 0 {
 		return true
@@ -396,9 +336,6 @@ func labelsMatch(runsOn []string, configured map[string]struct{}, dynamicPrefixe
 	for _, l := range runsOn {
 		k := normalizeLabel(l)
 		if k == "self-hosted" {
-			// "self-hosted" is GitHub-assigned to every self-hosted
-			// runner, so it's always satisfiable on this pool even
-			// if the operator didn't list it explicitly.
 			continue
 		}
 		if _, ok := configured[k]; !ok {
@@ -419,9 +356,6 @@ func hasDynamicLabelPrefix(label string, prefixes []string) bool {
 	return false
 }
 
-// normalizeLabel lower-cases and trims a label. GitHub treats labels
-// as case-insensitive (per the labels doc), so we do the same to avoid
-// rejecting Self-Hosted vs self-hosted.
 func normalizeLabel(s string) string {
 	return strings.ToLower(strings.TrimSpace(s))
 }

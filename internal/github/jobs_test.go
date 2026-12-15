@@ -28,8 +28,6 @@ func TestWorkflowJob_HappyPath_Queued(t *testing.T) {
 	}
 }
 
-// Cancelled job: Status=completed, Conclusion=cancelled. The dispatch
-// abort path keys on Status != queued, so verify both fields decode.
 func TestWorkflowJob_Cancelled(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"status":"completed","conclusion":"cancelled"}`))
@@ -45,9 +43,7 @@ func TestWorkflowJob_Cancelled(t *testing.T) {
 	}
 }
 
-// 404 is the "job deleted or inaccessible" terminal state and must be
-// surfaced as NotFound=true rather than an error — caller policy is
-// to mark the job cancelled.
+// Dispatch confirms a 404 before cancelling the job.
 func TestWorkflowJob_404_ReturnsNotFound(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
@@ -79,9 +75,6 @@ func TestWorkflowJob_AuthHeaderForwarded(t *testing.T) {
 	}
 }
 
-// 401 (e.g. installation token revoked because App was uninstalled
-// mid-dispatch) is surfaced as AuthFailed rather than an error so the
-// scheduler's confirm404 path can treat it equivalently to NotFound.
 func TestWorkflowJob_401_ReturnsAuthFailed(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
@@ -112,12 +105,7 @@ func TestWorkflowJob_403_ReturnsAuthFailed(t *testing.T) {
 	}
 }
 
-// Rate-limited 403s must NOT surface as AuthFailed: callers treat
-// AuthFailed as terminal ("App uninstalled") and cancel real jobs.
-// GitHub's primary rate limit is a 403 with x-ratelimit-remaining: 0;
-// the secondary limit is a 403/429 with Retry-After. Both must come
-// back as plain errors so callers take their transient-failure path
-// (skip this tick / proceed optimistically) and retry later.
+// Misclassifying rate limits as access failures could cancel a running job.
 func TestWorkflowJob_RateLimited_IsErrorNotAuthFailed(t *testing.T) {
 	cases := []struct {
 		name    string

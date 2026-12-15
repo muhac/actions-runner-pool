@@ -19,9 +19,6 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-// TestSmoke_BinaryStartsAndOpensDB builds the binary, starts it against a
-// temp DSN, hits /healthz, and asserts that all 5 expected tables were
-// created in the sqlite file. Opt-in via `go test -tags smoke ./cmd/gharp`.
 func TestSmoke_BinaryStartsAndOpensDB(t *testing.T) {
 	tmp := t.TempDir()
 	binPath := filepath.Join(tmp, "gharp")
@@ -46,10 +43,7 @@ func TestSmoke_BinaryStartsAndOpensDB(t *testing.T) {
 		"BASE_URL=http://127.0.0.1:"+port,
 		"STORE_DSN=file:"+dbPath,
 		"LOG_LEVEL=warn",
-		// Confine the reconciler's orphan sweep to a per-test
-		// namespace so it can't reach into the host's other gharp
-		// containers (notably the self-hosted runner this test
-		// runs in).
+		// Isolate cleanup from other runners on the Docker host.
 		"RUNNER_NAME_PREFIX=gharp-smoke-"+t.Name()+"-",
 	)
 	stderr, err := cmd.StderrPipe()

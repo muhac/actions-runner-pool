@@ -11,8 +11,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 )
 
-// AppJWT mints a short-lived JWT signed with the App private key (RS256).
-// Claims: iat=now-60s (clock skew), exp=now+10m, iss=appID.
+// AppJWT backdates the issue time by a minute to tolerate clock skew.
 func (c *Client) AppJWT(pem []byte, appID int64) (string, error) {
 	key, err := jwt.ParseRSAPrivateKeyFromPEM(pem)
 	if err != nil {
@@ -31,24 +30,18 @@ func (c *Client) AppJWT(pem []byte, appID int64) (string, error) {
 	return signed, nil
 }
 
-// cachedInstallationToken is a single entry in the token cache: the raw
-// token string and its effective expiry (server-reported expires_at minus
-// a 5-minute safety margin).
 type cachedInstallationToken struct {
 	token string
 	exp   time.Time
 }
 
-// InstallationToken returns a cached or freshly minted installation token.
-// Cache TTL is server-reported expires_at minus 5-minute safety margin.
+// InstallationToken reuses a token until five minutes before its reported expiry.
 func (c *Client) InstallationToken(ctx context.Context, jwt string, installationID int64) (string, error) {
 	if v, ok := c.tokenCache.Load(installationID); ok {
 		ct := v.(cachedInstallationToken)
 		if c.nowFn().Before(ct.exp) {
 			return ct.token, nil
 		}
-		// Stale entry — drop it so the cache doesn't grow forever for
-		// installations that came and went.
 		c.tokenCache.Delete(installationID)
 	}
 	tok, exp, err := c.fetchInstallationToken(ctx, jwt, installationID)

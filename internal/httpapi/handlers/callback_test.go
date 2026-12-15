@@ -37,9 +37,6 @@ func newCallbackHandler(t *testing.T, st *fakeStore, conv *fakeConverter) *Callb
 	}
 }
 
-// doIssuedCallback sends a callback carrying a state this handler itself
-// issued, in both the query and the cookie, as a browser that went
-// through /setup would.
 func doIssuedCallback(t *testing.T, h *CallbackHandler, code string) *httptest.ResponseRecorder {
 	t.Helper()
 	state := mustIssue(t, h.States)
@@ -173,8 +170,6 @@ func TestCallback_ClearsStateCookie_NotSecureOnHTTPBaseURL(t *testing.T) {
 	}
 }
 
-// The reported takeover: with an App installed, a request that makes up
-// its own state and cookie must not be able to swap in another App.
 func TestCallback_AppAlreadyConfigured_409WithoutConvertOrSave(t *testing.T) {
 	st := seededStore(t, "OWNER-PEM")
 	before := st.snapshot()
@@ -207,8 +202,6 @@ func TestCallback_AppAlreadyConfigured_409WithoutConvertOrSave(t *testing.T) {
 	}
 }
 
-// BASE_URL migration: /setup offers a fresh App when the stored one was
-// created for another base URL, so the callback has to accept it.
 func TestCallback_BaseURLChanged_ReplacesApp(t *testing.T) {
 	st := &fakeStore{appConfig: &store.AppConfig{
 		AppID: 42, Slug: "old-app", BaseURL: "https://old.example.test",
@@ -255,8 +248,6 @@ func TestCallback_LoadAppConfigFails_500WithoutConvert(t *testing.T) {
 	}
 }
 
-// The cookie and the query agreeing proves nothing: both come from the
-// request. Only a state this server issued is accepted.
 func TestCallback_StateNotIssuedByServer_400WithoutConvert(t *testing.T) {
 	st := &fakeStore{}
 	conv := &fakeConverter{creds: &github.AppCredentials{AppID: 666, Slug: "attacker-app"}}
@@ -277,10 +268,8 @@ func TestCallback_StateNotIssuedByServer_400WithoutConvert(t *testing.T) {
 	}
 }
 
-// GitHub has already created the App by the time the callback runs. If the
-// code exchange or the write fails, reloading the callback URL must be able
-// to retry; otherwise the App is stranded on GitHub with credentials nobody
-// can fetch.
+// A failed callback should preserve the issued state until it expires.
+// GitHub may still reject a previously exchanged code.
 func TestCallback_FailedAttemptCanBeRetriedWithTheSameState(t *testing.T) {
 	tests := []struct {
 		name string
@@ -322,8 +311,7 @@ func TestCallback_FailedAttemptCanBeRetriedWithTheSameState(t *testing.T) {
 	}
 }
 
-// A state stays valid until it expires, so what stops it from being used
-// again after setup is the configured-App check, not the state itself.
+// The configured-App check blocks replay even before the state expires.
 func TestCallback_StateReusedAfterSetupCompletes_409(t *testing.T) {
 	st := &fakeStore{}
 	conv := &fakeConverter{creds: &github.AppCredentials{AppID: 42, Slug: "owner-app"}}
@@ -367,8 +355,6 @@ func TestCallback_ExpiredState_400(t *testing.T) {
 	}
 }
 
-// A valid state in the query is not enough: the request must also come
-// from the browser that /setup gave the cookie to.
 func TestCallback_ValidStateWithoutMatchingCookie_400(t *testing.T) {
 	conv := &fakeConverter{creds: &github.AppCredentials{Slug: "x"}}
 	h := newCallbackHandler(t, &fakeStore{}, conv)

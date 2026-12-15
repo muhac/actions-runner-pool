@@ -1,33 +1,21 @@
 services:
   gharp:
-    # Local source build is the default. Run `docker compose pull` first
-    # to use the published image instead, or `docker compose up --build`
-    # to force a rebuild from source.
+    # Pull the published image or use docker compose up --build for local changes.
     build: .
     image: ghcr.io/muhac/gharp:1
     container_name: gharp
     restart: unless-stopped
     env_file: .env
-    # RUNNER_COMMAND uses YAML `>-` so the multi-line source folds to one
-    # line at runtime; .env can't hold multi-line values.
+    # Values set here take precedence over env_file.
     environment:
-      # Concurrent runner cap.
       MAX_CONCURRENT_RUNNERS: "4"
-      # Pin the runner image so reproducibility doesn't depend on
-      # whatever `latest` resolves to today. ubuntu-noble = 24.04.
       RUNNER_IMAGE: "myoung34/github-runner:ubuntu-noble"
       RUNNER_WORKDIR_ROOT: /tmp/gharp
-      # Bearer token for the admin/JSON APIs (dashboard, /jobs, /stats,
-      # retry/cancel). Read from the host env or .env (see .env.example).
-      # Empty value = anyone who can reach gharp can read them, and
-      # retry/cancel/credential rotation stay disabled.
+      # Without ADMIN_TOKEN, job data is public and admin writes are disabled.
       ADMIN_TOKEN: "${ADMIN_TOKEN:-}"
-      # Optional fixed token for the setup link (/setup?token=...). Empty
-      # = gharp generates one on every start and prints the link to its
-      # log.
+      # Leave empty to generate a fresh setup link at startup.
       SETUP_TOKEN: "${SETUP_TOKEN:-}"
-      # Optional: run a periodic maintenance command (e.g. to prune Docker
-      # storage). Both variables must be set together to enable the feature.
+      # Set both to enable periodic maintenance on the Docker host.
       # MAINTENANCE_COMMAND: '["docker","system","prune","-f","--volumes"]'
       # MAINTENANCE_INTERVAL: 6h
       RUNNER_COMMAND: >-
@@ -52,9 +40,7 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - gharp-data:/data
-      # Mount the workdir tree at the same path inside the gharp container
-      # and on the host, so `-v /tmp/gharp/...` sources in RUNNER_COMMAND
-      # resolve identically from both views.
+      # The Docker host and gharp must resolve runner workdirs at the same path.
       - /tmp/gharp:/tmp/gharp
 
 volumes:

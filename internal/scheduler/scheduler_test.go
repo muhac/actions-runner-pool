@@ -16,8 +16,6 @@ import (
 	"github.com/muhac/actions-runner-pool/internal/store"
 )
 
-// --- helpers -----------------------------------------------------------------
-
 func discardLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
@@ -27,12 +25,7 @@ func newTestScheduler(t *testing.T, cfg *config.Config, st store.Store, gh GitHu
 	s := New(cfg, st, gh, ln, discardLogger())
 	s.capBackoff = 1 * time.Millisecond
 	s.launchRetryBackoff = 1 * time.Millisecond
-	// Tighten the periodic replay so tests can observe a rescue without
-	// waiting a real minute. Tests that don't care still pay only the
-	// nil PendingJobs query cost per tick.
 	s.replayPeriod = 20 * time.Millisecond
-	// Skip the 404-confirm sleep so tests that exercise the cancel
-	// path don't burn 2 seconds per case.
 	s.notFoundConfirmDelay = 0
 	s.nameFn = func(jobID int64) (string, string) {
 		name := "test-runner"
@@ -49,8 +42,6 @@ func newCfg(maxConcurrent int) *config.Config {
 	}
 }
 
-// --- spy GitHub client -------------------------------------------------------
-
 type spyGH struct {
 	jwtCalls   atomic.Int64
 	instCalls  atomic.Int64
@@ -61,10 +52,7 @@ type spyGH struct {
 	regErr     error
 	wfJobErr   error
 	wfJobReply *github.WorkflowJobStatus
-	// wfJobReplies, when non-empty, is consumed in order: the Nth
-	// WorkflowJob call returns the Nth reply. Lets tests exercise the
-	// "second read disagrees with first" 404-confirm path. Empty falls
-	// back to wfJobReply (or the queued default).
+	// Script successive lookups to exercise the 404 confirmation path.
 	wfJobReplies []*github.WorkflowJobStatus
 	mu           sync.Mutex
 	callOrder    []string
@@ -132,8 +120,6 @@ func (g *spyGH) WorkflowJob(ctx context.Context, instTok, repo string, jobID int
 	return &github.WorkflowJobStatus{Status: "queued"}, nil
 }
 
-// --- spy launcher ------------------------------------------------------------
-
 type spyLauncher struct {
 	calls    atomic.Int64
 	mu       sync.Mutex
@@ -183,12 +169,6 @@ func (l *blockingLauncher) Launch(ctx context.Context, spec runner.Spec) error {
 	}
 }
 
-// --- in-memory-ish store wrappers via SQLite ---------------------------------
-//
-// We reuse the real SQLite store (in-memory file via tempdir) so test setup
-// matches production wiring. Tests focus on dispatch behavior, not store
-// behavior.
-
 func newStoreT(t *testing.T) *store.SQLite {
 	t.Helper()
 	s, err := store.OpenSQLite("file:" + t.TempDir() + "/sched.db")
@@ -236,10 +216,7 @@ func seedPendingJob(t *testing.T, st store.Store, jobID int64, repo string) {
 	}
 }
 
-// uniqueNameFn returns a nameFn yielding a distinct "test-runner-N"
-// per call — mirrors production's random-suffix names for tests where
-// the same job (or several jobs) dispatch more than once, so
-// InsertRunner doesn't PK-conflict on container_name.
+// Use distinct names to avoid collisions on the runners primary key.
 func uniqueNameFn() func(jobID int64) (string, string) {
 	var seq atomic.Int64
 	return func(jobID int64) (string, string) {
@@ -270,8 +247,6 @@ func itoa(n int64) string {
 	return string(b[i:])
 }
 
-// --- replay tests ------------------------------------------------------------
-
 func TestReplay_EnqueuesAllPending(t *testing.T) {
 	st := newStoreT(t)
 	for _, id := range []int64{10, 20, 30} {
@@ -299,15 +274,12 @@ func TestReplay_OverflowLeavesPending(t *testing.T) {
 	if got := len(s.jobCh); got != 256 {
 		t.Fatalf("channel depth %d, want 256 (full)", got)
 	}
-	// The 44 over-capacity jobs are left for the next startup; nothing
-	// should have panicked. Drain to confirm we can read what we enqueued.
+	// Jobs that missed the channel remain eligible for the next replay.
 	got := drainChan(s.jobCh)
 	if len(got) != 256 {
 		t.Fatalf("drained %d, want 256", len(got))
 	}
 }
-
-// --- dispatch tests ----------------------------------------------------------
 
 func TestDispatch_HappyPath_InsertsStartingRunnerAndLaunches(t *testing.T) {
 	st := newStoreT(t)
@@ -348,11 +320,7 @@ func TestDispatch_HappyPath_InsertsStartingRunnerAndLaunches(t *testing.T) {
 		t.Fatalf("runner row started_at is zero (year 0001) — must be set on insert")
 	}
 
-	// Job must be advanced past 'pending' so a restart's replay won't
-	// re-dispatch it immediately. The 'dispatched' status is the
-	// gharp-side placeholder; the webhook will promote it to
-	// 'in_progress' once GitHub binds a real runner. Binding stays
-	// 0/"" because that webhook hasn't landed yet.
+	// A successful launch must survive restart without immediate redispatch.
 	job, _ := st.GetJob(context.Background(), 1)
 	if job == nil || job.Status != "dispatched" {
 		t.Fatalf("job status=%v, want dispatched after launch", job)
@@ -368,7 +336,6 @@ func TestDispatch_ConcurrencyCap_RequeuesWithoutMintingTokens(t *testing.T) {
 	seedInstallation(t, st, 999, "owner/repo")
 	seedPendingJob(t, st, 1, "owner/repo")
 
-	// Cap = 1, and there's already 1 active runner.
 	if err := st.InsertRunner(context.Background(), &store.Runner{
 		ContainerName: "preexisting",
 		Repo:          "owner/repo",
@@ -392,8 +359,6 @@ func TestDispatch_ConcurrencyCap_RequeuesWithoutMintingTokens(t *testing.T) {
 	if ln.calls.Load() != 0 {
 		t.Fatalf("Launch called under cap: %d", ln.calls.Load())
 	}
-	// Re-enqueue is async (time.AfterFunc) — capBackoff is 1ms in tests
-	// so the read below should arrive promptly.
 	select {
 	case got := <-s.jobCh:
 		if got != 1 {
@@ -404,8 +369,6 @@ func TestDispatch_ConcurrencyCap_RequeuesWithoutMintingTokens(t *testing.T) {
 	}
 }
 
-// Stale row (received past the age gate) with no installation gets
-// cancelled — breaks the replay-loop case from the original race fix.
 func TestDispatch_NoInstallation_StaleRow_Cancels(t *testing.T) {
 	st := newStoreT(t)
 	seedAppConfig(t, st)
@@ -414,8 +377,6 @@ func TestDispatch_NoInstallation_StaleRow_Cancels(t *testing.T) {
 	gh := &spyGH{}
 	ln := &spyLauncher{}
 	s := newTestScheduler(t, newCfg(4), st, gh, ln)
-	// Force "now" to 1h after the row's ReceivedAt — well past the
-	// 1-min noInstallationCancelAge.
 	job, _ := st.GetJob(context.Background(), 1)
 	s.nowFn = func() time.Time { return job.ReceivedAt.Add(1 * time.Hour) }
 
@@ -433,11 +394,7 @@ func TestDispatch_NoInstallation_StaleRow_Cancels(t *testing.T) {
 	}
 }
 
-// Young row (received within the age gate) with no installation
-// stays pending — defends against the out-of-order webhook delivery
-// case where workflow_job:queued lands BEFORE
-// installation_repositories:added for the same repo. Cancelling here
-// would kill a real job whose install event is seconds away.
+// Allow time for an installation event that arrives after the job.
 func TestDispatch_NoInstallation_YoungRow_StaysPending(t *testing.T) {
 	st := newStoreT(t)
 	seedAppConfig(t, st)
@@ -446,7 +403,6 @@ func TestDispatch_NoInstallation_YoungRow_StaysPending(t *testing.T) {
 	gh := &spyGH{}
 	ln := &spyLauncher{}
 	s := newTestScheduler(t, newCfg(4), st, gh, ln)
-	// "Now" is the same instant the row was received → age = 0.
 	s.nowFn = func() time.Time {
 		j, _ := st.GetJob(context.Background(), 1)
 		return j.ReceivedAt
@@ -478,7 +434,6 @@ func TestDispatch_LaunchError_MarksFinished(t *testing.T) {
 	if got := ln.calls.Load(); got != 3 {
 		t.Fatalf("Launch calls = %d, want 3 (bounded retries)", got)
 	}
-	// ListActiveRunners filters to starting/idle/busy — finished should not appear.
 	active, _ := st.ListActiveRunners(context.Background())
 	if len(active) != 0 {
 		t.Fatalf("active runners after launch error = %d, want 0", len(active))
@@ -559,15 +514,10 @@ func TestDispatch_TokenOrder_CapBeforeJWT(t *testing.T) {
 
 	s.dispatch(context.Background(), 1)
 
-	// JWT (and downstream) must have run AFTER the cap check; we can't
-	// observe the cap call directly without a store spy, but we can assert
-	// the dispatch reached the mint stage at all (cap was below 4 here).
 	if gh.jwtCalls.Load() != 1 || gh.instCalls.Load() != 1 || gh.regCalls.Load() != 1 {
 		t.Fatalf("expected one of each mint, got jwt=%d inst=%d reg=%d",
 			gh.jwtCalls.Load(), gh.instCalls.Load(), gh.regCalls.Load())
 	}
-	// Order within github calls: AppJWT before InstallationToken before
-	// RegistrationToken before the pre-launch WorkflowJob check.
 	want := []string{"AppJWT", "InstallationToken", "RegistrationToken", "WorkflowJob"}
 	order := gh.order()
 	if len(order) != len(want) {
@@ -603,9 +553,7 @@ func TestDispatch_NonPendingJob_Skips(t *testing.T) {
 	}
 }
 
-// Non-pending job at cap must NOT be re-enqueued. The status check
-// runs before the cap check so the job short-circuits, otherwise it
-// would AfterFunc itself forever and crowd out real pending jobs.
+// Check status before capacity so completed jobs don't keep reappearing.
 func TestDispatch_NonPendingJobAtCap_DoesNotRequeue(t *testing.T) {
 	st := newStoreT(t)
 	seedAppConfig(t, st)
@@ -614,7 +562,6 @@ func TestDispatch_NonPendingJobAtCap_DoesNotRequeue(t *testing.T) {
 	if _, err := st.MarkJobInProgress(context.Background(), 1, 7, "real-runner"); err != nil {
 		t.Fatal(err)
 	}
-	// At cap (cfg=1, one active runner already).
 	if err := st.InsertRunner(context.Background(), &store.Runner{
 		ContainerName: "occupied", Repo: "owner/repo",
 		RunnerName: "occupied", Labels: "self-hosted", Status: "starting",
@@ -631,8 +578,6 @@ func TestDispatch_NonPendingJobAtCap_DoesNotRequeue(t *testing.T) {
 	}
 }
 
-// --- utility ----------------------------------------------------------------
-
 func drainChan(ch chan int64) []int64 {
 	var out []int64
 	for {
@@ -645,9 +590,6 @@ func drainChan(ch chan int64) []int64 {
 	}
 }
 
-// --- additional coverage -----------------------------------------------------
-
-// (1) Run loop: replays then drains channel; returns context.Canceled on stop.
 func TestRun_DispatchesEnqueuedAfterReplay(t *testing.T) {
 	st := newStoreT(t)
 	seedAppConfig(t, st)
@@ -664,8 +606,6 @@ func TestRun_DispatchesEnqueuedAfterReplay(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- s.Run(ctx) }()
 
-	// Wait until both replayed jobs have been dispatched. We poll on the
-	// launcher counter so the test is deterministic without sleeping.
 	deadline := time.Now().Add(2 * time.Second)
 	for ln.calls.Load() < 2 && time.Now().Before(deadline) {
 		time.Sleep(2 * time.Millisecond)
@@ -679,19 +619,13 @@ func TestRun_DispatchesEnqueuedAfterReplay(t *testing.T) {
 	}
 }
 
-// (3) periodic replay: a 'dispatched' row whose runner never claimed a
-// job becomes eligible after store.DispatchedReplayAge and gets re-dispatched
-// by the periodic ticker (not just startup replay).
 func TestRun_PeriodicReplay_RescuesStaleDispatched(t *testing.T) {
 	st := newStoreT(t)
 	seedAppConfig(t, st)
 	seedInstallation(t, st, 999, "owner/repo")
 	seedPendingJob(t, st, 1, "owner/repo")
 
-	// Move the job to 'dispatched' and backdate updated_at so it falls
-	// past store.DispatchedReplayAge — simulates the exact production scenario
-	// (gharp launched a runner, GitHub gave the runner to a different
-	// job, the row sat in dispatched).
+	// Simulate a launched runner that never claimed this job.
 	if err := st.MarkJobDispatched(context.Background(), 1); err != nil {
 		t.Fatal(err)
 	}
@@ -702,8 +636,7 @@ func TestRun_PeriodicReplay_RescuesStaleDispatched(t *testing.T) {
 	gh := &spyGH{}
 	ln := &spyLauncher{}
 	s := newTestScheduler(t, newCfg(8), st, gh, ln)
-	// Deliberately do NOT pre-enqueue; the rescue must come from the
-	// ticker re-running PendingJobs, not from a queued event.
+	// Start with an empty channel so dispatch must come from replay.
 	s.jobCh = make(chan int64, 256)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -722,7 +655,6 @@ func TestRun_PeriodicReplay_RescuesStaleDispatched(t *testing.T) {
 	}
 }
 
-// (2) cap-backoff vs ctx cancel: ctx cancelled while sleeping → no re-enqueue.
 func TestDispatch_CapBackoffCancelled_NoRequeue(t *testing.T) {
 	st := newStoreT(t)
 	seedAppConfig(t, st)
@@ -879,7 +811,6 @@ func TestRunWithDrain_DrainCancellationBoundsBlockedDispatch(t *testing.T) {
 	}
 }
 
-// (3) GitHub three-stage failures: each layer's error must short-circuit.
 func TestDispatch_GitHubErrors_ShortCircuit(t *testing.T) {
 	cases := []struct {
 		name           string
@@ -922,10 +853,8 @@ func TestDispatch_GitHubErrors_ShortCircuit(t *testing.T) {
 	}
 }
 
-// (4) GetAppConfig returns nil → bail without minting.
 func TestDispatch_NoAppConfig_StaysPending(t *testing.T) {
 	st := newStoreT(t)
-	// Do NOT seed app config.
 	seedInstallation(t, st, 999, "owner/repo")
 	seedPendingJob(t, st, 1, "owner/repo")
 
@@ -943,7 +872,6 @@ func TestDispatch_NoAppConfig_StaysPending(t *testing.T) {
 	}
 }
 
-// (5) InsertRunner conflict (PK collision) → no Launch.
 func TestDispatch_InsertRunnerConflict_NoLaunch(t *testing.T) {
 	st := newStoreT(t)
 	seedAppConfig(t, st)
@@ -971,14 +899,11 @@ func TestDispatch_InsertRunnerConflict_NoLaunch(t *testing.T) {
 	}
 }
 
-// (6) Channel-full re-enqueue logs warn but does not panic; job still in
-// sqlite as pending.
 func TestDispatch_CapRequeueWhenChannelFull(t *testing.T) {
 	st := newStoreT(t)
 	seedAppConfig(t, st)
 	seedInstallation(t, st, 999, "owner/repo")
 	seedPendingJob(t, st, 1, "owner/repo")
-	// One active runner = at cap (cfg=1).
 	if err := st.InsertRunner(context.Background(), &store.Runner{
 		ContainerName: "preexisting", Repo: "owner/repo",
 		RunnerName: "preexisting", Labels: "x", Status: "starting",
@@ -987,22 +912,18 @@ func TestDispatch_CapRequeueWhenChannelFull(t *testing.T) {
 	}
 
 	s := newTestScheduler(t, newCfg(1), st, &spyGH{}, &spyLauncher{})
-	// Saturate the channel so the cap-path Enqueue takes the default branch.
 	for i := 0; i < cap(s.jobCh); i++ {
 		s.jobCh <- int64(1000 + i)
 	}
 
 	s.dispatch(context.Background(), 1)
 
-	// Job 1 stays pending in sqlite; the dropped Enqueue is recoverable on
-	// next replay.
 	job, _ := st.GetJob(context.Background(), 1)
 	if job == nil || job.Status != "pending" {
 		t.Fatalf("job status=%v, want pending", job)
 	}
 }
 
-// (7) PendingJobs error → replay logs and returns; no panic.
 func TestReplay_StoreErrorDoesNotPanic(t *testing.T) {
 	s := newTestScheduler(t, newCfg(4), &errStore{pendingErr: errors.New("db down")}, &spyGH{}, &spyLauncher{})
 
@@ -1017,15 +938,10 @@ func TestReplay_StoreErrorDoesNotPanic(t *testing.T) {
 	}
 }
 
-// (8) Labels: runner registers with job.Labels, not cfg.RunnerLabels.
-// cfg.RunnerLabels is admission filter only (applied at the webhook), so
-// dispatch must register the runner with the labels GitHub will look for
-// when matching the queued job.
 func TestDispatch_RunnerLabelsCameFromJob(t *testing.T) {
 	st := newStoreT(t)
 	seedAppConfig(t, st)
 	seedInstallation(t, st, 999, "owner/repo")
-	// seedPendingJob writes job.Labels = "self-hosted"; override below.
 	seedPendingJob(t, st, 1, "owner/repo")
 	if _, err := st.InsertJobIfNew(context.Background(), &store.Job{
 		ID: 2, Repo: "owner/repo", Action: "queued",
@@ -1035,8 +951,7 @@ func TestDispatch_RunnerLabelsCameFromJob(t *testing.T) {
 	}
 
 	cfg := newCfg(4)
-	// cfg.RunnerLabels is non-empty AND different from job.Labels — the
-	// fix is: ignore cfg here, use job's full label set.
+	// Use different pool and job labels to catch accidental substitution.
 	cfg.RunnerLabels = []string{"self-hosted"}
 	gh := &spyGH{}
 	ln := &spyLauncher{}
@@ -1054,21 +969,17 @@ func TestDispatch_RunnerLabelsCameFromJob(t *testing.T) {
 	}
 }
 
-// (9) Concurrent dispatch of same jobID: only one Launch wins (PK guard on
-// runners.container_name keeps the second from launching).
 func TestDispatch_ConcurrentSameJobID_AtMostOneLaunch(t *testing.T) {
 	st := newStoreT(t)
 	seedAppConfig(t, st)
 	seedInstallation(t, st, 999, "owner/repo")
 	seedPendingJob(t, st, 1, "owner/repo")
 
-	// Both goroutines must produce the SAME container_name so the PK
-	// collision exposes any missing serialization.
+	// Force a container-name collision to exercise the primary key guard.
 	gh := &spyGH{}
 	ln := &spyLauncher{}
 	s := newTestScheduler(t, newCfg(8), st, gh, ln)
 	s.nameFn = func(jobID int64) (string, string) {
-		// Identical name across calls is the whole point.
 		return "shared-runner", "shared-runner"
 	}
 
@@ -1088,11 +999,7 @@ func TestDispatch_ConcurrentSameJobID_AtMostOneLaunch(t *testing.T) {
 	}
 }
 
-// A duplicate channel copy of a job that was JUST dispatched (cap
-// backoff + periodic replay both Enqueue without dedupe) must not
-// launch a second runner. Unlike the concurrent-same-name test above,
-// production names are unique per attempt, so the container-name PK
-// can't save us here — only the dispatched-age guard can.
+// A duplicate can arrive while GitHub still reports the job as queued.
 func TestDispatch_FreshlyDispatchedDuplicate_NoSecondLaunch(t *testing.T) {
 	st := newStoreT(t)
 	seedAppConfig(t, st)
@@ -1119,9 +1026,6 @@ func TestDispatch_FreshlyDispatchedDuplicate_NoSecondLaunch(t *testing.T) {
 	}
 }
 
-// The dispatched-age guard must not break the rescue path: a
-// 'dispatched' row older than store.DispatchedReplayAge (runner lost
-// the assignment race) is re-dispatched, launching a fresh runner.
 func TestDispatch_StaleDispatched_IsRedispatched(t *testing.T) {
 	st := newStoreT(t)
 	seedAppConfig(t, st)
@@ -1144,18 +1048,13 @@ func TestDispatch_StaleDispatched_IsRedispatched(t *testing.T) {
 		t.Fatalf("Launch calls = %d, want 2 (stale dispatched row must be rescued)", got)
 	}
 
-	// The rescue refreshed updated_at (MarkJobDispatched), so the guard
-	// must re-arm: an immediate duplicate copy is skipped again.
 	s.dispatch(context.Background(), 1)
 	if got := ln.calls.Load(); got != 2 {
 		t.Fatalf("Launch calls = %d, want 2 (guard must re-arm after rescue resets the window)", got)
 	}
 }
 
-// The guard's exact boundary leans toward rescue: age strictly under
-// store.DispatchedReplayAge is skipped as a duplicate, age equal to it
-// is allowed through. Pinned with an injected clock so the test is
-// deterministic.
+// Dispatch permits rescue exactly at the age threshold.
 func TestDispatch_DispatchedAgeBoundary(t *testing.T) {
 	st := newStoreT(t)
 	seedAppConfig(t, st)
@@ -1188,11 +1087,6 @@ func TestDispatch_DispatchedAgeBoundary(t *testing.T) {
 	}
 }
 
-// --- pre-launch GitHub WorkflowJob check ------------------------------------
-
-// GitHub reports the job is completed -> dispatch must abort BEFORE
-// InsertRunner and mark the local row terminal so replay does not keep
-// trying a job GitHub has already finished.
 func TestDispatch_PreLaunch_GitHubCompleted_MarksCompleted(t *testing.T) {
 	st := newStoreT(t)
 	seedAppConfig(t, st)
@@ -1220,8 +1114,6 @@ func TestDispatch_PreLaunch_GitHubCompleted_MarksCompleted(t *testing.T) {
 	}
 }
 
-// 404 confirmed on retry → mark cancelled. Two consecutive 404s mean
-// the job is genuinely gone, not a momentary GitHub flake.
 func TestDispatch_PreLaunch_GitHub404_MarksCancelled(t *testing.T) {
 	st := newStoreT(t)
 	seedAppConfig(t, st)
@@ -1251,9 +1143,6 @@ func TestDispatch_PreLaunch_GitHub404_MarksCancelled(t *testing.T) {
 	}
 }
 
-// First call returns 404, second returns queued — must NOT cancel.
-// Catches the failure mode where a single transient GitHub 404 (CDN
-// edge propagation, brief outage) wrongly kills a real queued job.
 func TestDispatch_PreLaunch_GitHub404_NotConfirmed_ProceedsToLaunch(t *testing.T) {
 	st := newStoreT(t)
 	seedAppConfig(t, st)
@@ -1277,11 +1166,7 @@ func TestDispatch_PreLaunch_GitHub404_NotConfirmed_ProceedsToLaunch(t *testing.T
 	}
 }
 
-// AuthFailed on the confirm read = the App was uninstalled mid-
-// dispatch (the install token still authenticates fine on the first
-// call but stops working seconds later). Treat as confirmed: cancel
-// the job rather than launching a runner whose install token won't
-// register.
+// A permission failure on the second lookup confirms loss of access.
 func TestDispatch_PreLaunch_GitHub404_AuthFailedOnConfirm_Cancels(t *testing.T) {
 	st := newStoreT(t)
 	seedAppConfig(t, st)
@@ -1305,10 +1190,6 @@ func TestDispatch_PreLaunch_GitHub404_AuthFailedOnConfirm_Cancels(t *testing.T) 
 	}
 }
 
-// ctx cancelled while waiting on the 404-confirm sleep → dispatch
-// must abandon, NOT fall through to InsertRunner/Launch with a dying
-// ctx (which would leave a half-created orphan visible to the orphan
-// sweep only after the grace window).
 func TestDispatch_PreLaunch_GitHub404_CtxCancel_AbandonsLaunch(t *testing.T) {
 	st := newStoreT(t)
 	seedAppConfig(t, st)
@@ -1337,9 +1218,6 @@ func TestDispatch_PreLaunch_GitHub404_CtxCancel_AbandonsLaunch(t *testing.T) {
 	}
 }
 
-// API hiccup must NOT block dispatch — refusing on transient failures
-// would create a worse failure mode where real jobs never run. The
-// reconciler + replay catch any wasted launch.
 func TestDispatch_PreLaunch_WorkflowJobError_ProceedsOptimistically(t *testing.T) {
 	st := newStoreT(t)
 	seedAppConfig(t, st)
@@ -1356,8 +1234,6 @@ func TestDispatch_PreLaunch_WorkflowJobError_ProceedsOptimistically(t *testing.T
 	}
 }
 
-// Status==in_progress is the "another runner won the binding race"
-// branch — same handling as cancelled: abort before InsertRunner.
 func TestDispatch_PreLaunch_GitHubInProgress_AbortsBeforeInsert(t *testing.T) {
 	st := newStoreT(t)
 	seedAppConfig(t, st)

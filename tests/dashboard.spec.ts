@@ -1,9 +1,5 @@
 import { test, expect, Route } from "@playwright/test";
 
-// ---------------------------------------------------------------------------
-// Fixtures / helpers
-// ---------------------------------------------------------------------------
-
 const STATS_EMPTY = {
   jobs: { pending: 0, dispatched: 0, in_progress: 0, completed: 0 },
   capacity: { active_runners: 0, available_slots: 4, max_concurrent_runners: 4 },
@@ -64,7 +60,6 @@ async function mockApis(
   stats = STATS_EMPTY,
   jobs = JOBS_EMPTY
 ): Promise<void> {
-  // Each call handles a single route; callers wire this up with page.route.
   const url = route.request().url();
   if (url.includes("/stats")) {
     await route.fulfill({ contentType: "application/json", body: JSON.stringify(stats) });
@@ -74,10 +69,6 @@ async function mockApis(
     await route.continue();
   }
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 test.beforeEach(async ({ page }) => {
   // Clear sessionStorage between tests so token state doesn't leak.
@@ -130,7 +121,6 @@ test("renders job rows from /jobs response", async ({ page }) => {
   await expect(page.locator("#tableCount")).toHaveText("2 jobs");
   await expect(page.locator("#emptyState")).toBeHidden();
 
-  // Verify badge classes exist for the two statuses.
   await expect(rows.nth(0).locator(".badge.in_progress")).toBeVisible();
   await expect(rows.nth(1).locator(".badge.pending")).toBeVisible();
 });
@@ -167,13 +157,10 @@ test("filtering by status sends correct query params", async ({ page }) => {
     return url.includes("/jobs") && url.includes("status=pending") && url.includes("status=in_progress");
   });
 
-  // Check "pending" checkbox.
   await page.locator('input[name=status][value=pending]').check();
-  // Check "in_progress" checkbox.
   await page.locator('input[name=status][value=in_progress]').check();
   await expect(page.locator('input[name=status][value=pending]')).toBeChecked();
   await expect(page.locator('input[name=status][value=in_progress]')).toBeChecked();
-  // Click Apply to trigger the request.
   await page.locator("#applyFiltersButton").click();
 
   const req = await jobsRequest;
@@ -214,7 +201,6 @@ test("token panel toggles on Token button click", async ({ page }) => {
 
   await page.goto("/");
 
-  // Auth panel starts hidden.
   await expect(page.locator("#authPanel")).toBeHidden();
 
   await page.locator("#tokenButton").click();
@@ -251,12 +237,10 @@ test("clear token button removes token from sessionStorage", async ({ page }) =>
 
   await page.goto("/");
 
-  // Plant a token first via the form.
   await page.locator("#tokenButton").click();
   await page.locator("#tokenInput").fill("to-be-cleared");
   await page.locator("#saveTokenButton").click();
 
-  // Now clear it.
   await page.locator("#tokenButton").click();
   await page.locator("#clearTokenButton").click();
 
@@ -282,7 +266,6 @@ test("retry button calls POST /jobs/:id/retry", async ({ page }) => {
 
   await page.goto("/");
 
-  // Wait for the table to populate, then click the Retry button in the first row.
   await expect(page.locator("#jobsBody tr")).not.toHaveCount(0);
   await page.getByRole("button", { name: /retry/i }).first().click();
   expect(retryCalled).toBe(true);
@@ -304,7 +287,6 @@ test("cancel button calls POST /jobs/:id/cancel", async ({ page }) => {
 
   await page.goto("/");
 
-  // Second row (id=2) – cancel.
   await page.locator("#jobsBody tr").nth(1).locator("button", { hasText: /cancel/i }).click();
   expect(cancelCalled).toBe(true);
 });
@@ -372,6 +354,5 @@ test("last updated text shown after refresh", async ({ page }) => {
 
   await page.goto("/");
 
-  // After initial auto-refresh the text should change from "Not refreshed yet".
   await expect(page.locator("#lastUpdated")).not.toHaveText("Not refreshed yet");
 });

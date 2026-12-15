@@ -12,8 +12,6 @@ import (
 	"github.com/muhac/actions-runner-pool/internal/store"
 )
 
-// fakeStore is a minimal Store implementation; only the methods the
-// handlers reach are non-stub.
 type fakeStore struct {
 	store.Store // embed nil interface so missing methods panic loudly if hit
 	appConfig   *store.AppConfig
@@ -125,9 +123,6 @@ func (f *fakeStore) CancelPendingJobsForRepo(_ context.Context, repo string) (in
 }
 
 func (f *fakeStore) CancelJobIfPending(_ context.Context, jobID int64) (bool, error) {
-	// Webhook handlers don't call this; only dispatch does. Embedded
-	// store.Store would panic via nil deref if a future test does, so
-	// surface a clear panic instead.
 	panic("CancelJobIfPending called on handler test fake")
 }
 
@@ -138,7 +133,6 @@ func (f *fakeStore) UpdateRunnerStatusByName(_ context.Context, runnerName, stat
 
 const testSetupToken = "0123456789abcdef0123456789abcdef"
 
-// setupURL is /setup as the link in gharp's startup log spells it.
 const setupURL = "/setup?token=" + testSetupToken
 
 func newSetupHandler(t *testing.T, baseURL string, st store.Store) *SetupHandler {
@@ -172,8 +166,6 @@ func TestSetup_FreshInstall_RendersForm(t *testing.T) {
 	if !strings.Contains(body, `name="manifest"`) {
 		t.Errorf("missing manifest hidden field in body")
 	}
-	// Manifest JSON is HTML-escaped inside value=; verify the App name
-	// prefix is present (the suffix is a hash of BaseURL).
 	if !strings.Contains(body, "gharp-") {
 		t.Errorf("manifest payload not embedded; body=%s", body)
 	}
@@ -252,7 +244,6 @@ func TestSetup_ConfiguredInstall_RendersInstallLink(t *testing.T) {
 }
 
 func TestSetup_BaseURLMismatch_RendersForm(t *testing.T) {
-	// app_config.BaseURL is from a previous deployment — treat as fresh.
 	st := &fakeStore{appConfig: &store.AppConfig{
 		Slug: "old-app", BaseURL: "https://old.example.test",
 	}}
@@ -285,8 +276,6 @@ func TestSetup_NoSetupStates_500(t *testing.T) {
 	}
 }
 
-// With no App stored, /setup must not start a manifest flow for a caller
-// who cannot show the token from gharp's startup log.
 func TestSetup_FreshInstall_WithoutValidToken_403Locked(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -326,8 +315,7 @@ func TestSetup_FreshInstall_WithoutValidToken_403Locked(t *testing.T) {
 	}
 }
 
-// BASE_URL drift reopens setup; it must be locked the same way, also when
-// the App stored for the old URL still works.
+// URL drift requires the same setup token check as an empty database.
 func TestSetup_BaseURLMismatch_WithoutToken_403Locked(t *testing.T) {
 	st := &fakeStore{appConfig: &store.AppConfig{
 		Slug: "old-app", BaseURL: "http://example.test",

@@ -156,18 +156,11 @@ func TestWebhook_InstallationRepositoriesAddedRemoved(t *testing.T) {
 	if len(st.removedRepoInstallation) != 1 || st.removedRepoInstallation[0] != "alice/gone" {
 		t.Errorf("expected remove alice/gone, got %+v", st.removedRepoInstallation)
 	}
-	// New behavior: removed repos must also have their pending jobs
-	// cancelled, otherwise dispatch keeps trying to mint a token for
-	// an installation that no longer covers them.
 	if len(st.cancelledForRepo) != 1 || st.cancelledForRepo[0] != "alice/gone" {
 		t.Errorf("expected CancelPendingJobsForRepo(alice/gone), got %+v", st.cancelledForRepo)
 	}
 }
 
-// installation:deleted means the App was uninstalled. We must (a)
-// drop the repo->installation rows for every covered repo so dispatch
-// stops trying to mint tokens, and (b) cancel any still-dispatchable
-// jobs so they don't sit pending forever.
 func TestWebhook_InstallationDeleted_CancelsAndUnmaps(t *testing.T) {
 	body := []byte(`{
 		"action": "deleted",
@@ -364,10 +357,6 @@ func TestWebhook_PublicRepo_AllowlistMismatchDrops(t *testing.T) {
 	}
 }
 
-// Pool advertises [linux] but a job requires [self-hosted, gpu] →
-// must be rejected because gpu is not satisfiable. Pre-superset, this
-// also failed (no overlap). Post-superset, the rejection mechanism
-// changed but the outcome is the same.
 func TestWebhook_LabelFilter_DropsNonMatching(t *testing.T) {
 	body := []byte(`{
 		"action": "queued",
@@ -499,11 +488,7 @@ func TestWebhook_PublicRepo_InProgressStillUpdatesLifecycle(t *testing.T) {
 }
 
 func TestWebhook_InProgress_EmptyRunnerName_Skipped(t *testing.T) {
-	// Observed in production: GitHub fires in_progress with runner_id=0
-	// and runner_name="" when our gharp-launched runner lost the race
-	// to a different runner (the runner↔job drift documented in
-	// architecture.md). Without this skip, the row's status would
-	// advance to in_progress and PendingJobs replay couldn't rescue it.
+	// A missing runner name must leave the job eligible for replay.
 	body := []byte(`{
 		"action": "in_progress",
 		"workflow_job": {"id": 12345, "runner_id": 0, "runner_name": "", "labels": ["self-hosted"]},
@@ -525,10 +510,6 @@ func TestWebhook_InProgress_EmptyRunnerName_Skipped(t *testing.T) {
 }
 
 func TestWebhook_InProgress_NoOpWhenAlreadyAdvanced_DoesNotTouchRunner(t *testing.T) {
-	// A late in_progress arriving after the row is already completed
-	// must not flip the (now finished) runner back to busy. The fake's
-	// markJobInProgressNoOp simulates the store's WHERE-status guard
-	// returning advanced=false.
 	body := []byte(`{
 		"action": "in_progress",
 		"workflow_job": {"id": 12345, "runner_id": 77, "runner_name": "runner-A", "labels": ["self-hosted"]},
@@ -646,12 +627,6 @@ func TestWebhook_EmptySecret_RejectsSignature(t *testing.T) {
 	}
 }
 
-// labelsMatch enforces GitHub's cumulative runs-on semantics: a job is
-// only accepted if every required label can be satisfied by this pool.
-// 'self-hosted' is implicit (GitHub auto-assigns it) so it's always
-// satisfiable. Labels matching a dynamic prefix are satisfiable without
-// predeclaring every generated value in RUNNER_LABELS. Empty configured =
-// serve everything (legacy behavior for direct callers/tests).
 func TestLabelsMatch_SupersetSemantics(t *testing.T) {
 	makeSet := func(labels []string) map[string]struct{} {
 		out := make(map[string]struct{}, len(labels))
@@ -667,9 +642,6 @@ func TestLabelsMatch_SupersetSemantics(t *testing.T) {
 		dynamic    []string
 		want       bool
 	}{
-		// The original failure mode: pool advertises self-hosted, job
-		// also wants gpu — must REJECT (current code accepted it,
-		// leaving a ghost runner GitHub never bound).
 		{"requires-extra-label", []string{"self-hosted", "gpu"}, []string{"self-hosted"}, nil, false},
 		{"all-required-present", []string{"self-hosted", "gpu"}, []string{"gpu"}, nil, true},
 		{"only-self-hosted", []string{"self-hosted"}, []string{}, nil, true},

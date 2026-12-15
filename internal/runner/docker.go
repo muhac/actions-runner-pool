@@ -1,4 +1,4 @@
-// Package runner manages the execution of GitHub Actions runners via Docker containers.
+// Package runner renders and executes the configured runner command.
 package runner
 
 import (
@@ -12,13 +12,11 @@ import (
 	"github.com/muhac/actions-runner-pool/internal/config"
 )
 
-// Launcher executes GitHub Actions runners as Docker containers.
 type Launcher struct {
 	cfg                 *config.Config
 	launchObserveWindow time.Duration
 }
 
-// NewLauncher creates a new Launcher instance.
 func NewLauncher(cfg *config.Config) *Launcher {
 	return &Launcher{
 		cfg:                 cfg,
@@ -26,7 +24,7 @@ func NewLauncher(cfg *config.Config) *Launcher {
 	}
 }
 
-// Spec provides the data for rendering and executing a docker run command.
+// Spec supplies the template values for a single launch.
 type Spec struct {
 	ContainerName     string
 	RegistrationToken string
@@ -36,9 +34,8 @@ type Spec struct {
 	Image             string
 }
 
-// Launch renders the runner command template and starts a Docker container.
-// Observes process briefly to catch early startup failures, then relies on
-// webhooks and reconciliation for lifecycle tracking.
+// Launch checks for early command failures. A successful return does
+// not establish that the runner registered or claimed a job.
 func (l *Launcher) Launch(ctx context.Context, spec Spec) error {
 	if spec.Image == "" {
 		spec.Image = l.cfg.RunnerImage

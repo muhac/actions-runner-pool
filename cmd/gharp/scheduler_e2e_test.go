@@ -30,9 +30,6 @@ import (
 	"github.com/muhac/actions-runner-pool/internal/store"
 )
 
-// buildTestBinary compiles the gharp binary into binPath with the race
-// detector enabled so that the in-process scheduler drain path exercised by
-// integration tests is also covered by the race detector.
 func buildTestBinary(t *testing.T, binPath string) {
 	t.Helper()
 	if out, err := exec.Command("go", "build", "-race", "-o", binPath, ".").CombinedOutput(); err != nil {
@@ -40,19 +37,13 @@ func buildTestBinary(t *testing.T, binPath string) {
 	}
 }
 
-// TestIntegration_QueuedJob_DispatchesRunner exercises the Phase 4 hot path
-// end-to-end: signed `workflow_job: queued` webhook → store → scheduler
-// replay/dispatch → fake GitHub API mints tokens → launcher exec is invoked.
-//
-// `docker` is replaced by `/usr/bin/true` (or the platform equivalent) via
-// the RUNNER_COMMAND env override, so this test does not require a docker
-// daemon. The fake GitHub API serves installation + registration tokens.
+// Exercise the signed webhook and dispatch path with a fake GitHub API
+// and a no-op runner command.
 func TestIntegration_QueuedJob_DispatchesRunner(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("RUNNER_COMMAND substitution uses a unix path")
 	}
 
-	// 1. RSA key for the App JWT signature path.
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatalf("rsa: %v", err)
@@ -62,8 +53,6 @@ func TestIntegration_QueuedJob_DispatchesRunner(t *testing.T) {
 		Bytes: x509.MarshalPKCS1PrivateKey(key),
 	})
 
-	// 2. Fake GitHub API. Counts hits per endpoint so the test can assert
-	//    the dispatch sequence ran against it.
 	var instTokenHits, regTokenHits atomic.Int64
 	gh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -82,15 +71,12 @@ func TestIntegration_QueuedJob_DispatchesRunner(t *testing.T) {
 				"expires_at": time.Now().Add(1 * time.Hour).Format(time.RFC3339),
 			})
 		case strings.Contains(r.URL.Path, "/actions/jobs/"):
-			// Pre-launch GitHub truth check; return queued so
-			// dispatch proceeds.
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"status":     "queued",
 				"conclusion": nil,
 			})
 		case strings.HasSuffix(r.URL.Path, "/actions/runners"):
-			// Reconciler GitHub-side ghost sweep — empty list.
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"total_count": 0,
@@ -103,9 +89,6 @@ func TestIntegration_QueuedJob_DispatchesRunner(t *testing.T) {
 	}))
 	defer gh.Close()
 
-	// 3. Boot binary with RUNNER_COMMAND replaced by /usr/bin/true so
-	//    "launching a container" is a no-op syscall — but the call still
-	//    has to happen for InsertRunner -> Launch to complete.
 	tmp := t.TempDir()
 	binPath := filepath.Join(tmp, "gharp")
 	buildTestBinary(t, binPath)
@@ -115,7 +98,6 @@ func TestIntegration_QueuedJob_DispatchesRunner(t *testing.T) {
 	}
 	dbPath := filepath.Join(tmp, "it.db")
 
-	// Pre-seed app_config with the real PEM and a known webhook secret.
 	st, err := store.OpenSQLite("file:" + dbPath)
 	if err != nil {
 		t.Fatal(err)
@@ -128,8 +110,6 @@ func TestIntegration_QueuedJob_DispatchesRunner(t *testing.T) {
 	}
 	_ = st.Close()
 
-	// RUNNER_COMMAND must contain every required placeholder per
-	// config.requiredPlaceholders, even if /usr/bin/true ignores them.
 	runnerCmd, _ := json.Marshal([]string{
 		"/usr/bin/true",
 		"{{.ContainerName}}",
@@ -150,8 +130,6 @@ func TestIntegration_QueuedJob_DispatchesRunner(t *testing.T) {
 		"RUNNER_COMMAND="+string(runnerCmd),
 		"MAX_CONCURRENT_RUNNERS=4",
 		"LOG_LEVEL=warn",
-		// Per-test prefix so the binary's reconciler doesn't reach
-		// into other gharp containers on the host.
 		"RUNNER_NAME_PREFIX=gharp-it-"+t.Name()+"-",
 	)
 	stderr, err := cmd.StderrPipe()
@@ -172,7 +150,6 @@ func TestIntegration_QueuedJob_DispatchesRunner(t *testing.T) {
 		t.Fatalf("healthz never up: %v", err)
 	}
 
-	// 4. Send installation webhook so installation_repos is populated.
 	instBody, _ := json.Marshal(map[string]any{
 		"action": "created",
 		"installation": map[string]any{
@@ -189,7 +166,6 @@ func TestIntegration_QueuedJob_DispatchesRunner(t *testing.T) {
 	}
 	_ = resp.Body.Close()
 
-	// 5. Fire workflow_job: queued.
 	jobID := int64(424242)
 	jobBody, _ := json.Marshal(map[string]any{
 		"action": "queued",
@@ -208,7 +184,7 @@ func TestIntegration_QueuedJob_DispatchesRunner(t *testing.T) {
 	}
 	_ = resp.Body.Close()
 
-	// 6. Poll the DB for a runners row. Dispatch is async so we wait.
+	// Dispatch runs asynchronously.
 	db, err := sql.Open("sqlite", "file:"+dbPath)
 	if err != nil {
 		t.Fatal(err)
@@ -248,9 +224,6 @@ func TestIntegration_QueuedJob_DispatchesRunner(t *testing.T) {
 	}
 }
 
-// TestIntegration_StartupReplay_RecoversPendingJob seeds a `pending` job in
-// the DB BEFORE the binary starts, then asserts the scheduler's startup
-// replay picks it up and reaches the launch path.
 func TestIntegration_StartupReplay_RecoversPendingJob(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("RUNNER_COMMAND substitution uses a unix path")
@@ -296,7 +269,6 @@ func TestIntegration_StartupReplay_RecoversPendingJob(t *testing.T) {
 	tmp := t.TempDir()
 	dbPath := filepath.Join(tmp, "it.db")
 
-	// Seed app_config + installation + a PENDING job before the binary boots.
 	st, err := store.OpenSQLite("file:" + dbPath)
 	if err != nil {
 		t.Fatal(err)
@@ -363,7 +335,6 @@ func TestIntegration_StartupReplay_RecoversPendingJob(t *testing.T) {
 		t.Fatalf("healthz: %v", err)
 	}
 
-	// Replay should have fired by now; poll for the runners row.
 	db, err := sql.Open("sqlite", "file:"+dbPath)
 	if err != nil {
 		t.Fatal(err)
@@ -386,16 +357,12 @@ func TestIntegration_StartupReplay_RecoversPendingJob(t *testing.T) {
 	}
 }
 
-// --- shared boot helper for the cases below ---------------------------------
-
 type bootResult struct {
 	baseURL string
 	dbPath  string
 	gh      *httptest.Server
 }
 
-// bootFakeGitHub starts a fake GitHub API server whose handler is supplied by
-// the caller. The server's URL is returned for use as GITHUB_API_BASE.
 func bootFakeGitHub(t *testing.T, h http.HandlerFunc) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(h)
@@ -403,9 +370,6 @@ func bootFakeGitHub(t *testing.T, h http.HandlerFunc) *httptest.Server {
 	return srv
 }
 
-// bootBinary builds and starts the gharp binary with the provided extra env
-// (env overrides defaults like RUNNER_COMMAND/MAX_CONCURRENT_RUNNERS).
-// Returns the listen URL and DB path. Cleanup is registered on t.
 func bootBinary(t *testing.T, ghURL string, extraEnv map[string]string) bootResult {
 	t.Helper()
 	if runtime.GOOS == "windows" {
@@ -420,8 +384,6 @@ func bootBinary(t *testing.T, ghURL string, extraEnv map[string]string) bootResu
 	}
 	dbPath := filepath.Join(tmp, "it.db")
 
-	// Each boot needs an app_config row with a real PEM. Generate one per
-	// boot — cheap (~50 ms) and isolates tests from each other.
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatal(err)
@@ -455,10 +417,7 @@ func bootBinary(t *testing.T, ghURL string, extraEnv map[string]string) bootResu
 		"RUNNER_COMMAND":         string(defaultRunnerCmd),
 		"MAX_CONCURRENT_RUNNERS": "4",
 		"LOG_LEVEL":              "warn",
-		// Confine the reconciler's orphan sweep to a per-test
-		// namespace so the binary doesn't reach into other gharp
-		// containers on the host (notably the self-hosted runner
-		// container the test itself runs in).
+		// Keep cleanup isolated from other runners on a shared Docker host.
 		"RUNNER_NAME_PREFIX": "gharp-it-" + t.Name() + "-",
 	}
 	for k, v := range extraEnv {
@@ -492,8 +451,6 @@ func bootBinary(t *testing.T, ghURL string, extraEnv map[string]string) bootResu
 	return bootResult{baseURL: baseURL, dbPath: dbPath}
 }
 
-// installRepo posts a signed `installation: created` webhook for the given
-// installation/repo, asserting 200.
 func installRepo(t *testing.T, baseURL string, instID int64, repo string) {
 	t.Helper()
 	body, _ := json.Marshal(map[string]any{
@@ -513,7 +470,6 @@ func installRepo(t *testing.T, baseURL string, instID int64, repo string) {
 	_ = resp.Body.Close()
 }
 
-// queueJob posts a signed `workflow_job: queued` webhook for jobID/repo.
 func queueJob(t *testing.T, baseURL string, jobID, instID int64, repo string) {
 	t.Helper()
 	body, _ := json.Marshal(map[string]any{
@@ -534,8 +490,6 @@ func queueJob(t *testing.T, baseURL string, jobID, instID int64, repo string) {
 	_ = resp.Body.Close()
 }
 
-// happyGitHubHandler serves installation and registration tokens for any
-// installation id and any repo, counting hits in the supplied atomics.
 func happyGitHubHandler(instHits, regHits *atomic.Int64) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -556,16 +510,11 @@ func happyGitHubHandler(instHits, regHits *atomic.Int64) http.HandlerFunc {
 				"expires_at": time.Now().Add(1 * time.Hour).Format(time.RFC3339),
 			})
 		case strings.Contains(r.URL.Path, "/actions/jobs/"):
-			// Pre-launch GitHub truth check (added with the
-			// reconciler PR). Return "queued" so dispatch proceeds.
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"status":     "queued",
 				"conclusion": nil,
 			})
 		case strings.HasSuffix(r.URL.Path, "/actions/runners"):
-			// Reconciler GitHub-side ghost sweep. Return empty
-			// list so the sweep is a no-op (it would only DELETE
-			// runners not in our active set anyway).
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"total_count": 0,
 				"runners":     []any{},
@@ -607,8 +556,6 @@ func waitForFile(path string, timeout time.Duration) error {
 	}
 	return fmt.Errorf("timed out after %s waiting for %s", timeout, path)
 }
-
-// --- additional integration scenarios ---------------------------------------
 
 func TestIntegration_SIGTERM_DrainsInflightDispatch(t *testing.T) {
 	if runtime.GOOS == "windows" {
@@ -752,21 +699,14 @@ func TestIntegration_SIGTERM_DrainsInflightDispatch(t *testing.T) {
 	}
 }
 
-// (cap) MAX_CONCURRENT_RUNNERS=1 with a pre-existing 'starting' row: the new
-// queued job re-queues, no second runners row appears, no token mint happens.
 func TestIntegration_ConcurrencyCap_BlocksLaunch(t *testing.T) {
 	var instHits, regHits atomic.Int64
 	gh := bootFakeGitHub(t, happyGitHubHandler(&instHits, &regHits))
 
 	tmp := t.TempDir()
 	dbPath := filepath.Join(tmp, "it.db")
-	// Pre-seed a runner row in 'starting' so the cap is already at 1.
-	// The seed must reference a REAL running container — otherwise
-	// the reconciler's ghost sweep (any active row whose container
-	// `docker inspect` can't find -> mark finished) clears it on the
-	// first tick and the cap-blocks-launch invariant we're asserting
-	// no longer holds. We launch a long-sleeping busybox so the row
-	// stays active for the duration of the test.
+	// Use a real container to keep the slot occupied. Reconciliation
+	// would release a missing container's slot at startup.
 	containerName := "gharp-it-cap-occupied"
 	if out, err := exec.Command("docker", "run", "-d", "--rm",
 		"--name", containerName, "busybox", "sleep", "60").CombinedOutput(); err != nil {
@@ -788,9 +728,6 @@ func TestIntegration_ConcurrencyCap_BlocksLaunch(t *testing.T) {
 	}
 	_ = st.Close()
 
-	// Boot a binary that uses THIS db (instead of the one bootBinary creates).
-	// We do that by passing STORE_DSN through extraEnv, but bootBinary always
-	// reseeds app_config. So instead: build a tiny custom boot here.
 	binPath := filepath.Join(tmp, "gharp")
 	buildTestBinary(t, binPath)
 	port, _ := freePort()
@@ -820,9 +757,6 @@ func TestIntegration_ConcurrencyCap_BlocksLaunch(t *testing.T) {
 		"STORE_DSN=file:"+dbPath, "GITHUB_API_BASE="+gh.URL,
 		"RUNNER_COMMAND="+string(runnerCmd),
 		"MAX_CONCURRENT_RUNNERS=1", "LOG_LEVEL=warn",
-		// Cap-occupied container name uses 'gharp-it-cap-' prefix; the
-		// reconciler's orphan sweep must use the same so it sees the
-		// pre-seeded container as in-namespace.
 		"RUNNER_NAME_PREFIX=gharp-it-cap-",
 	)
 	stderr, _ := cmd.StderrPipe()
@@ -840,10 +774,7 @@ func TestIntegration_ConcurrencyCap_BlocksLaunch(t *testing.T) {
 	installRepo(t, baseURL, 99, "owner/repo")
 	queueJob(t, baseURL, 1234, 99, "owner/repo")
 
-	// Short observation window — confirm NO second runner row appears
-	// and NO token mints happen while the cap is in effect. The default
-	// capBackoff is 2s so we won't see a re-attempt within this window;
-	// what we're checking is "dispatch bailed early without minting".
+	// Observe the initial dispatch before the two-second capacity retry.
 	time.Sleep(300 * time.Millisecond)
 
 	db, _ := sql.Open("sqlite", "file:"+dbPath)
@@ -855,14 +786,11 @@ func TestIntegration_ConcurrencyCap_BlocksLaunch(t *testing.T) {
 	if n != 1 {
 		t.Errorf("runners count=%d, want 1 (cap should block launch)", n)
 	}
-	// instHits != 0 is expected — the reconciler's GitHub-side sweep
-	// runs once at startup and mints an install token to list this
-	// repo's runners. What we're really asserting is that the
-	// DISPATCH path didn't mint a registration token under cap.
+	// Reconciliation may request an installation token at startup.
+	// Only dispatch requests a registration token.
 	if regHits.Load() != 0 {
 		t.Errorf("registration token mints=%d, want 0 under cap (dispatch must not run)", regHits.Load())
 	}
-	// Job is still pending in sqlite for the next replay.
 	var status string
 	if err := db.QueryRow(`SELECT status FROM jobs WHERE id=1234`).Scan(&status); err != nil {
 		t.Fatal(err)
@@ -872,10 +800,7 @@ func TestIntegration_ConcurrencyCap_BlocksLaunch(t *testing.T) {
 	}
 }
 
-// (launch error) RUNNER_COMMAND=/usr/bin/false — exec returns non-zero AFTER
-// Start, but Launch only checks Start success. So the launch is "successful"
-// from the binary's perspective, and runners.status stays 'starting'. To
-// actually exercise the launch-error branch, we point at a non-existent path.
+// Use a missing executable to fail at Start, before the launch observation window.
 func TestIntegration_LaunchExecMissing_RunnerMarkedFinished(t *testing.T) {
 	var instHits, regHits atomic.Int64
 	gh := bootFakeGitHub(t, happyGitHubHandler(&instHits, &regHits))
@@ -893,8 +818,6 @@ func TestIntegration_LaunchExecMissing_RunnerMarkedFinished(t *testing.T) {
 	installRepo(t, r.baseURL, 99, "owner/repo")
 	queueJob(t, r.baseURL, 4321, 99, "owner/repo")
 
-	// A row should appear in runners (InsertRunner happens BEFORE Launch),
-	// and Launch's exec error should flip status to 'finished'.
 	db, _ := sql.Open("sqlite", "file:"+r.dbPath)
 	defer func() { _ = db.Close() }()
 	var status string
@@ -911,24 +834,14 @@ func TestIntegration_LaunchExecMissing_RunnerMarkedFinished(t *testing.T) {
 	}
 }
 
-// (lazy installation) workflow_job arrives BEFORE installation event.
-// webhook lazy-writes installation_repos from the payload's installation.id,
-// but no `installations` row exists yet, so InstallationForRepo's JOIN is
-// empty → dispatch leaves the job pending. After we then post the
-// installation event, the next replay (we trigger by a second queued post
-// to nudge dispatch via a cheap requeue) reaches Launch.
-//
-// This test pins the documented "lazy fallback" behavior (architecture.md
-// §webhook handling): a missed installation event is recoverable.
+// A queued event alone cannot create the installation record needed by dispatch.
 func TestIntegration_LazyInstallationRecovers_AfterFollowupEvent(t *testing.T) {
 	var instHits, regHits atomic.Int64
 	gh := bootFakeGitHub(t, happyGitHubHandler(&instHits, &regHits))
 	r := bootBinary(t, gh.URL, nil)
 
-	// Send workflow_job first — no installation event has fired yet.
 	queueJob(t, r.baseURL, 9999, 88, "owner/repo")
 
-	// Brief wait to let dispatch try and bail (no installation row).
 	time.Sleep(200 * time.Millisecond)
 	if regHits.Load() != 0 {
 		t.Fatalf("registration token minted before installation event: %d", regHits.Load())
@@ -937,19 +850,9 @@ func TestIntegration_LazyInstallationRecovers_AfterFollowupEvent(t *testing.T) {
 		t.Fatalf("runners count=%d before install, want 0", got)
 	}
 
-	// Now send the installation event for the same repo+id.
 	installRepo(t, r.baseURL, 88, "owner/repo")
 
-	// The job is still in sqlite as pending. No automatic re-dispatch
-	// happens just because the installation arrived (recovery is via
-	// startup replay or a new webhook). To trigger, send a duplicate
-	// workflow_job: the dedupe guard prevents a new jobs row, but the
-	// webhook also re-Enqueues — wait, actually the webhook only enqueues
-	// on `inserted=true`. So the truly clean recovery here is restart.
-	//
-	// Easier check: just confirm the lazy-write happened (the webhook
-	// inserted the installation_repos row from the payload), and document
-	// that explicit re-dispatch awaits restart/replay.
+	// The installation event restores the mapping. Dispatch waits for replay.
 	db, _ := sql.Open("sqlite", "file:"+r.dbPath)
 	defer func() { _ = db.Close() }()
 	var instID int64

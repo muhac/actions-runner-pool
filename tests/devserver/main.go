@@ -1,8 +1,5 @@
-// devserver is a minimal HTTP server for Playwright tests.
-// It serves the dashboard HTML and CSS using the real embedded templates,
-// and exposes /healthz for the playwright webServer readinessCheck.
-// All API endpoints (/stats, /jobs, etc.) are intentionally omitted —
-// tests mock them with page.route().
+// Package main serves the embedded dashboard for Playwright. Tests intercept
+// API calls with page.route.
 package main
 
 import (
@@ -23,14 +20,7 @@ func main() {
 
 	mux := http.NewServeMux()
 
-	// Force the admin-write kill-switch on in the devserver so the
-	// Playwright tests can click retry/cancel buttons — production
-	// gharp gates them server-side rendering disabled buttons when
-	// ALLOW_ADMIN_EDIT is unset (the default). The API calls those
-	// buttons fire are still mocked via page.route() in the test
-	// suite, so this doesn't widen the test's auth surface. The token
-	// is never checked here; it is set because the flag does nothing
-	// without one.
+	// Rendering write controls requires both the flag and a nonempty token.
 	dashboard := &handlers.DashboardHandler{Cfg: &config.Config{AllowAdminEdit: true, AdminToken: "devserver"}}
 	mux.HandleFunc("GET /{$}", dashboard.Get)
 	mux.Handle("GET /css/", handlers.CSSHandler())
