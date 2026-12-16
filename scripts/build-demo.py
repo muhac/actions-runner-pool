@@ -2,14 +2,22 @@
 """Prepare the dashboard template and CSS for GitHub Pages.
 
 Run python3 scripts/build-demo.py [output_dir] (default ./site).
-The patcher checks its insertion points but leaves Go template actions
-unrendered, including those inside the dashboard script.
+
+The dashboard is a Go template. This script evaluates its if/else/end
+actions itself, with the values in TEMPLATE_DATA, and stops on any
+action it does not know, so a template change cannot ship a page with
+raw template syntax in it. It then checks every inline script with
+`node --check`; in CI a missing node is an error.
 """
 
 from __future__ import annotations
 
+import os
+import re
 import shutil
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -17,6 +25,14 @@ SRC = REPO / "internal/httpapi/handlers/templates/dashboard.html"
 CSS = REPO / "internal/httpapi/handlers/templates/css/pico.green.min.css"
 OUT_ROOT = Path(sys.argv[1]) if len(sys.argv) > 1 else REPO / "site"
 OUT_DIR = OUT_ROOT / "demo"
+
+# What the server renders once admin writes are enabled. The mock below
+# answers retry, cancel and rotation, so the demo shows those controls.
+TEMPLATE_DATA = {"AllowAdminEdit": True, "AdminTokenMissing": False}
+
+ACTION = re.compile(r"\{\{(-?)\s*(.*?)\s*(-?)\}\}", re.S)
+CONDITION = re.compile(r"if (not )?\.(\w+)")
+INLINE_SCRIPT = re.compile(r"<script>(.*?)</script>", re.S)
 
 BANNER = """\
 <aside style="background:#fff8c5;border-bottom:1px solid #d4a72c;padding:0.5rem 1rem;text-align:center;font-size:0.85rem;color:#6b4d00;">
@@ -159,6 +175,11 @@ SHIM = r"""<script>
     if (u.pathname === "/stats" && method === "GET") return json(buildStats());
     if (u.pathname === "/jobs" && method === "GET") return json(filterJobs(u.searchParams));
 
+    if (u.pathname === "/admin/app-config" && method === "PATCH") {
+      const field = Object.keys(JSON.parse(init.body))[0];
+      return json({ rotated: [field], [field + "_fingerprint"]: "sha256:demo00000000" });
+    }
+
     const action = u.pathname.match(/^\/jobs\/(\d+)\/(retry|cancel)$/);
     if (action && method === "POST") {
       const id = parseInt(action[1], 10);
@@ -181,6 +202,82 @@ SHIM = r"""<script>
 })();
 </script>
 """
+
+
+def render(src: str) -> str:
+    """Evaluate the template's conditionals the way html/template would."""
+
+    def fail(m: re.Match[str], why: str) -> None:
+        line = src.count("\n", 0, m.start()) + 1
+        sys.exit(f"build-demo: {SRC.name}:{line}: {why}: {m.group(0)}")
+
+    out: list[str] = []
+    # One entry per open {{if}}: [emitting outside it, its condition, else seen].
+    stack: list[list[bool]] = []
+    emitting = True
+    trim_left = False
+    pos = 0
+    for m in ACTION.finditer(src):
+        text = src[pos : m.start()]
+        if trim_left:
+            text = text.lstrip()
+        if m.group(1):
+            text = text.rstrip()
+        if emitting:
+            out.append(text)
+        trim_left = bool(m.group(3))
+        pos = m.end()
+
+        action = m.group(2)
+        cond = CONDITION.fullmatch(action)
+        if cond:
+            if cond.group(2) not in TEMPLATE_DATA:
+                fail(m, "no value in TEMPLATE_DATA for this field")
+            value = TEMPLATE_DATA[cond.group(2)] != bool(cond.group(1))
+            stack.append([emitting, value, False])
+            emitting = emitting and value
+        elif action == "else":
+            if not stack or stack[-1][2]:
+                fail(m, "else without a matching if")
+            stack[-1][2] = True
+            emitting = stack[-1][0] and not stack[-1][1]
+        elif action == "end":
+            if not stack:
+                fail(m, "end without a matching if")
+            emitting = stack.pop()[0]
+        else:
+            fail(m, "template action this script cannot evaluate")
+
+    if stack:
+        sys.exit(f"build-demo: {SRC.name}: {len(stack)} unclosed if")
+    tail = src[pos:]
+    out.append(tail.lstrip() if trim_left else tail)
+    html = "".join(out)
+    if "{{" in html:
+        line = html.count("\n", 0, html.index("{{")) + 1
+        sys.exit(f"build-demo: template syntax left in the output at line {line}")
+    return html
+
+
+def check_scripts(html: str) -> None:
+    """Fail on a script the browser would refuse to run."""
+    node = shutil.which("node")
+    if node is None:
+        if os.environ.get("CI"):
+            sys.exit("build-demo: node is required in CI to check the page scripts")
+        print("build-demo: node not found, page scripts NOT syntax-checked")
+        return
+    scripts = INLINE_SCRIPT.findall(html)
+    if len(scripts) != 2:
+        sys.exit(f"build-demo: expected the mock and the dashboard script, found {len(scripts)}")
+    with tempfile.TemporaryDirectory() as tmp:
+        for i, body in enumerate(scripts):
+            path = Path(tmp) / f"inline-{i}.cjs"
+            path.write_text(body)
+            res = subprocess.run([node, "--check", str(path)], capture_output=True, text=True)
+            if res.returncode != 0:
+                sys.exit(f"build-demo: inline script {i} does not parse:\n{res.stderr}")
+    print(f"checked {len(scripts)} inline scripts with node --check")
 
 
 def patch(html: str) -> str:
@@ -221,7 +318,8 @@ def main() -> None:
     (OUT_DIR / "css").mkdir(exist_ok=True)
     shutil.copy(CSS, OUT_DIR / "css/pico.green.min.css")
 
-    out_html = patch(SRC.read_text())
+    out_html = patch(render(SRC.read_text()))
+    check_scripts(out_html)
     (OUT_DIR / "index.html").write_text(out_html)
 
     print(f"wrote {OUT_DIR / 'index.html'} ({len(out_html):,} bytes)")

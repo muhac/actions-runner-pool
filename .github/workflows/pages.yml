@@ -1,6 +1,8 @@
 name: Pages
 
-# Build on PRs to catch changes to the template anchors used by build-demo.py.
+# Build on PRs too: build-demo.py fails on template syntax it cannot
+# evaluate and on page scripts that do not parse, so a dashboard change
+# cannot deploy a broken demo.
 on:
   push:
     branches: [main]
