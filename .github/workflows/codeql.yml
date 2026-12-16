@@ -29,6 +29,16 @@ jobs:
         with:
           languages: go
           queries: security-and-quality
+          # go/log-injection flags every log call that carries webhook
+          # data. gharp passes such data to slog as attribute values,
+          # which the text handler quotes and escapes, so a newline in a
+          # repository or job name cannot start a second log line. The
+          # rule only produced false positives here (39 of them).
+          # Revisit if request data is ever formatted into a log message.
+          config: |
+            query-filters:
+              - exclude:
+                  id: go/log-injection
 
       - name: Autobuild
         uses: github/codeql-action/autobuild@v4.39.5
