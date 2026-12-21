@@ -24,6 +24,7 @@ type GitHubClient interface {
 	AppJWT(pem []byte, appID int64) (string, error)
 	InstallationToken(ctx context.Context, jwt string, installationID int64) (string, error)
 	RegistrationToken(ctx context.Context, installationToken, repoFullName string) (string, error)
+	GenerateJITConfig(ctx context.Context, installationToken, owner, repo, name string, runnerGroupID int64, labels []string, workFolder string) (string, error)
 	WorkflowJob(ctx context.Context, installationToken, repoFullName string, jobID int64) (*github.WorkflowJobStatus, error)
 }
 
@@ -228,16 +229,57 @@ func (s *Scheduler) dispatchWithContext(runCtx, drainCtx context.Context, jobID 
 		s.log.Error("dispatch: InstallationToken failed", "job_id", jobID, "err", err)
 		return
 	}
-	regTok, err := s.gh.RegistrationToken(drainCtx, instTok, job.Repo)
-	if err != nil {
-		s.log.Error("dispatch: RegistrationToken failed", "job_id", jobID, "repo", job.Repo, "err", err)
-		return
+	var regTok string
+	if !s.cfg.RunnerUsesJITConfig {
+		regTok, err = s.gh.RegistrationToken(drainCtx, instTok, job.Repo)
+		if err != nil {
+			s.log.Error("dispatch: RegistrationToken failed", "job_id", jobID, "repo", job.Repo, "err", err)
+			return
+		}
+	}
+
+	// Register the job's full label set, including dynamic labels. The pool's
+	// configured labels only control admission.
+	containerName, runnerName := s.nameFn(jobID)
+	spec := runner.Spec{
+		ContainerName:     containerName,
+		RegistrationToken: regTok,
+		RunnerName:        runnerName,
+		RepoURL:           s.cfg.GitHubWebBase + "/" + job.Repo,
+		Labels:            job.Labels,
+		Image:             s.cfg.RunnerImage,
 	}
 
 	// The job may have been claimed or cancelled while we fetched tokens.
+	// JIT issuance creates a GitHub runner immediately. Require a queued
+	// job before issuing it, then recheck after the credential round-trip.
 	live, err := s.gh.WorkflowJob(drainCtx, instTok, job.Repo, jobID)
+	var launchAttempted bool
+	if s.cfg.RunnerUsesJITConfig && err == nil && !live.NotFound && live.Status == "queued" {
+		if !s.reserveRunner(drainCtx, job, spec) {
+			return
+		}
+		defer func() {
+			if !launchAttempted {
+				if err := s.store.UpdateRunnerStatus(drainCtx, containerName, "finished"); err != nil {
+					s.log.Error("dispatch: UpdateRunnerStatus(finished) before JIT launch failed", "container", containerName, "err", err)
+				}
+			}
+		}()
+		spec.JITConfig, err = s.requestJITConfig(drainCtx, instTok, job.Repo, runnerName, spec.Labels)
+		if err != nil {
+			s.log.Error("dispatch: GenerateJITConfig failed", "job_id", jobID, "repo", job.Repo, "err", err)
+			return
+		}
+		live, err = s.gh.WorkflowJob(drainCtx, instTok, job.Repo, jobID)
+	}
+
 	switch {
 	case err != nil:
+		if s.cfg.RunnerUsesJITConfig {
+			s.log.Warn("dispatch: WorkflowJob check failed; deferring JIT launch", "job_id", jobID, "err", err)
+			return
+		}
 		// A transient lookup failure should not stall the queue.
 		s.log.Warn("dispatch: WorkflowJob check failed; proceeding optimistically", "job_id", jobID, "err", err)
 	case live.NotFound:
@@ -249,6 +291,10 @@ func (s *Scheduler) dispatchWithContext(runCtx, drainCtx context.Context, jobID 
 			return
 		}
 		if !confirmed {
+			if s.cfg.RunnerUsesJITConfig {
+				s.log.Info("dispatch: 404 not confirmed on retry; deferring JIT launch", "job_id", jobID)
+				return
+			}
 			s.log.Info("dispatch: 404 not confirmed on retry; proceeding optimistically", "job_id", jobID)
 			break
 		}
@@ -278,31 +324,10 @@ func (s *Scheduler) dispatchWithContext(runCtx, drainCtx context.Context, jobID 
 		return
 	}
 
-	// Record the runner before launch so reconciliation can account for it.
-	// Register the job's full label set, including dynamic labels. The pool's
-	// configured labels only control admission.
-	containerName, runnerName := s.nameFn(jobID)
-	rowLabels := job.Labels
-	if err := s.store.InsertRunner(drainCtx, &store.Runner{
-		ContainerName: containerName,
-		Repo:          job.Repo,
-		RunnerName:    runnerName,
-		Labels:        rowLabels,
-		Status:        "starting",
-		StartedAt:     time.Now(),
-	}); err != nil {
-		s.log.Error("dispatch: InsertRunner failed", "job_id", jobID, "err", err)
+	if !s.cfg.RunnerUsesJITConfig && !s.reserveRunner(drainCtx, job, spec) {
 		return
 	}
-
-	spec := runner.Spec{
-		ContainerName:     containerName,
-		RegistrationToken: regTok,
-		RunnerName:        runnerName,
-		RepoURL:           s.cfg.GitHubWebBase + "/" + job.Repo,
-		Labels:            rowLabels,
-		Image:             s.cfg.RunnerImage,
-	}
+	launchAttempted = true
 	if err := s.launchWithRetry(drainCtx, jobID, containerName, spec); err != nil {
 		s.log.Error("dispatch: Launch failed", "job_id", jobID, "container", containerName, "err", err)
 		if uerr := s.store.UpdateRunnerStatus(drainCtx, containerName, "finished"); uerr != nil {
@@ -320,6 +345,11 @@ func (s *Scheduler) dispatchWithContext(runCtx, drainCtx context.Context, jobID 
 }
 
 func (s *Scheduler) launchWithRetry(ctx context.Context, jobID int64, containerName string, spec runner.Spec) error {
+	// Even a failed launch might have consumed the single-use JIT config.
+	// A subsequent dispatch gets a fresh name and credential.
+	if s.cfg.RunnerUsesJITConfig {
+		return s.runner.Launch(ctx, spec)
+	}
 	maxAttempts := s.launchRetryMax
 	if maxAttempts < 1 {
 		maxAttempts = 1
