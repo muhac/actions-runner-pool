@@ -4,8 +4,10 @@ package runner
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os/exec"
+	"strings"
 	"text/template"
 	"time"
 
@@ -28,6 +30,7 @@ func NewLauncher(cfg *config.Config) *Launcher {
 type Spec struct {
 	ContainerName     string
 	RegistrationToken string
+	JITConfig         string
 	RunnerName        string
 	RepoURL           string
 	Labels            string
@@ -40,16 +43,37 @@ func (l *Launcher) Launch(ctx context.Context, spec Spec) error {
 	if spec.Image == "" {
 		spec.Image = l.cfg.RunnerImage
 	}
+	jit := l.cfg.RunnerUsesJITConfig
+	if jit && spec.JITConfig == "" {
+		return errors.New("runner command requires JIT config")
+	}
 	args := make([]string, len(l.cfg.RunnerCommand))
+	hasJITConfig := false
 	for i, raw := range l.cfg.RunnerCommand {
 		rendered, err := renderArg(raw, spec)
 		if err != nil {
+			if jit {
+				return fmt.Errorf("cannot render JIT runner command argument %d", i)
+			}
 			return fmt.Errorf("render arg %d (%q): %w", i, raw, err)
 		}
 		args[i] = rendered
+		if jit && strings.Contains(rendered, spec.JITConfig) {
+			if i == 0 {
+				return errors.New("JIT config cannot be used as the executable")
+			}
+			hasJITConfig = true
+		}
 	}
+	if jit && !hasJITConfig {
+		return errors.New("runner command did not render the JIT config")
+	}
+	// Leave stdout and stderr unattached so child output cannot expose credentials.
 	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
 	if err := cmd.Start(); err != nil {
+		if jit {
+			return errors.New("cannot start JIT runner command")
+		}
 		return err
 	}
 	return l.observeLaunch(ctx, cmd)

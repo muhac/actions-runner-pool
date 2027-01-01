@@ -97,10 +97,20 @@ The binary defaults to this argument list.
 ]
 ```
 
-At startup gharp checks for the five literal placeholders above other
-than the optional `{{.Image}}`. It renders each argument as a Go template
-at launch and invokes the command directly. Keep the container name for
-reconciliation and configure your image to exit after one job.
+At startup gharp checks for the literal placeholders `{{.ContainerName}}`,
+`{{.RunnerName}}`, `{{.RepoURL}}`, `{{.Labels}}`, and exactly one credential
+placeholder: `{{.RegistrationToken}}` or `{{.JITConfig}}` (with `{{.Image}}`
+optional). It renders each argument as a Go template at launch and invokes the
+command directly. Keep the container name for reconciliation and configure your
+image to exit after one job.
+
+When `RUNNER_COMMAND` uses `{{.JITConfig}}`, gharp calls GitHub's
+`POST /repos/{owner}/{repo}/actions/runners/generate-jitconfig` endpoint with
+the reserved runner name, the job's full label set, work folder `_work`, and
+`RUNNER_GROUP_ID` (default `1`, must be a positive integer). The worker can
+start directly with `run.sh --jitconfig <encoded_jit_config>` (or
+`run.cmd --jitconfig <encoded_jit_config>` on Windows) without calling
+`config.sh` or `config.cmd` at startup.
 
 ## GitHub endpoints
 

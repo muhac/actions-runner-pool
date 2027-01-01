@@ -54,6 +54,8 @@ type Config struct {
 	ShutdownDrainTimeout time.Duration
 	DockerHost           string
 	RunnerWorkdirRoot    string
+	RunnerGroupID        int64
+	RunnerUsesJITConfig  bool
 	// Maintenance runs argv directly, without template expansion.
 	MaintenanceCommand  []string
 	MaintenanceInterval time.Duration
@@ -75,7 +77,6 @@ var defaultRunnerCommand = []string{
 
 var requiredPlaceholders = []string{
 	"{{.ContainerName}}",
-	"{{.RegistrationToken}}",
 	"{{.RunnerName}}",
 	"{{.RepoURL}}",
 	"{{.Labels}}",
@@ -169,6 +170,23 @@ func Load() (*Config, error) {
 		if !strings.Contains(joined, p) {
 			return nil, fmt.Errorf("RUNNER_COMMAND missing required placeholder %s", p)
 		}
+	}
+
+	register, jit, err := runnerCredentialPlaceholders(c.RunnerCommand)
+	if err != nil {
+		return nil, err
+	}
+	if register == jit {
+		return nil, errors.New("RUNNER_COMMAND must use exactly one of {{.RegistrationToken}} and {{.JITConfig}}")
+	}
+	c.RunnerUsesJITConfig = jit
+	c.RunnerGroupID = 1
+	if jit {
+		group, err := strconv.ParseInt(envOr("RUNNER_GROUP_ID", "1"), 10, 64)
+		if err != nil || group < 1 {
+			return nil, errors.New("RUNNER_GROUP_ID must be a positive integer")
+		}
+		c.RunnerGroupID = group
 	}
 
 	maintCmd, err := loadMaintenanceCommand()

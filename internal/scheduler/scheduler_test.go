@@ -99,6 +99,10 @@ func (g *spyGH) RegistrationToken(ctx context.Context, instTok, repo string) (st
 	return "reg-token", nil
 }
 
+func (g *spyGH) GenerateJITConfig(context.Context, string, string, string, string, int64, []string, string) (string, error) {
+	panic("unexpected JIT request in a registration-token test")
+}
+
 func (g *spyGH) WorkflowJob(ctx context.Context, instTok, repo string, jobID int64) (*github.WorkflowJobStatus, error) {
 	g.wfJobCalls.Add(1)
 	g.recordCall("WorkflowJob")
